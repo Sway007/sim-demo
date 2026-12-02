@@ -24,6 +24,9 @@ public:
     double potentialEnergy() const;
     double totalEnergy() const { return kineticEnergy() + potentialEnergy(); }
     Vec2 momentum() const;
+    // Append a body and refresh the cached accelerations so the next step()
+    // stays a correct Velocity Verlet step.
+    void addBody(Body b);
 
     std::vector<Body> bodies;
     double g;

@@ -1,6 +1,7 @@
 // Minimal dependency-free tests (run via ctest).
 #include <cmath>
 #include <cstdio>
+#include <vector>
 #include "sim.hpp"
 
 static int failures = 0;
@@ -31,10 +32,25 @@ static void two_body_circular_orbit_keeps_radius() {
     CHECK(std::fabs(r - 10.0) < 1e-3, "radius drifted to %f", r);
 }
 
+static void add_body_matches_constructed_world() {
+    // A world built incrementally with addBody must evolve exactly like one
+    // constructed with all bodies at once (cached accelerations refreshed).
+    World ref = solarSystem();
+    std::vector<Body> first(ref.bodies.begin(), ref.bodies.end() - 1);
+    World inc(first, ref.g, ref.softening);
+    inc.addBody(ref.bodies.back());
+    for (int i = 0; i < 1000; ++i) { ref.step(0.001); inc.step(0.001); }
+    double maxErr = 0.0;
+    for (size_t i = 0; i < ref.bodies.size(); ++i)
+        maxErr = std::fmax(maxErr, (ref.bodies[i].pos - inc.bodies[i].pos).norm());
+    CHECK(inc.bodies.size() == ref.bodies.size() && maxErr == 0.0, "max pos diff %e", maxErr);
+}
+
 int main() {
     energy_is_conserved();
     momentum_is_conserved();
     two_body_circular_orbit_keeps_radius();
+    add_body_matches_constructed_world();
     std::printf("%s (%d failure(s))\n", failures ? "FAILED" : "PASSED", failures);
     return failures ? 1 : 0;
 }

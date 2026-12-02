@@ -1,5 +1,6 @@
 #include "sim.hpp"
 #include <cmath>
+#include <utility>
 
 World::World(std::vector<Body> b, double g_, double soft)
     : bodies(std::move(b)), g(g_), softening(soft) {
@@ -32,6 +33,11 @@ void World::step(double dt) {
         bodies[i].vel += acc_[i] * (0.5 * dt);
     }
     time += dt;
+}
+
+void World::addBody(Body b) {
+    bodies.push_back(std::move(b));
+    acc_ = accelerations();
 }
 
 double World::kineticEnergy() const {
