@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  cpp:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-13, ubuntu-latest]   # macos-latest = Apple Silicon, macos-13 = Intel
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: cpp
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+      - run: cmake --build build -j
+      - run: ctest --test-dir build --output-on-failure
+      - run: ./build/sim-demo --csv trajectory.csv
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cpp-sim-demo-${{ matrix.os }}
+          path: |
+            cpp/build/sim-demo
+            cpp/trajectory.csv
+
+  rust:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-13, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release
+      - run: cargo test --release
+      - run: ./target/release/sim-demo --csv trajectory.csv
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rust-sim-demo-${{ matrix.os }}
+          path: |
+            rust/target/release/sim-demo
+            rust/trajectory.csv

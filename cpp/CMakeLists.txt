@@ -1,0 +1,25 @@
+cmake_minimum_required(VERSION 3.16)
+project(sim_demo_cpp LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Release)
+endif()
+
+add_library(nbody STATIC src/sim.cpp src/render.cpp)
+target_include_directories(nbody PUBLIC src)
+if(MSVC)
+  target_compile_options(nbody PRIVATE /W4)
+else()
+  target_compile_options(nbody PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
+add_executable(sim-demo src/main.cpp)
+target_link_libraries(sim-demo PRIVATE nbody)
+
+enable_testing()
+add_executable(sim-tests tests/test_sim.cpp)
+target_link_libraries(sim-tests PRIVATE nbody)
+add_test(NAME sim-tests COMMAND sim-tests)
