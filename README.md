@@ -20,7 +20,7 @@
 
 右侧面板：播放/暂停、单步、重置；速度（每帧物理步数）、步长 dt、尾迹长度滑块；尾迹 / 标签开关；实时统计（时间、FPS、总能量、能量漂移 |dE/E0|、动量、天体数）和能量漂移曲线。
 
-截图模式（CI 冒烟测试用）：`sim-gui --frames 180 --screenshot out.png`
+截图模式（CI 冒烟测试用）：`sim-gui --frames 180 --screenshot out.png`。CI 的截图保存在 Mac 本地 `~/sim-demo-ci/run-<编号>/`（不上传 artifact）。
 
 ## 在 macOS 上运行
 
