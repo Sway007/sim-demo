@@ -14,7 +14,7 @@ concurrency:
 jobs:
   cpp:
     runs-on: [self-hosted, macOS, ARM64]
-    timeout-minutes: 20
+    timeout-minutes: 30
     defaults:
       run:
         working-directory: cpp
@@ -29,10 +29,17 @@ jobs:
       - run: cmake --build build -j
       - run: ctest --test-dir build --output-on-failure
       - run: ./build/sim-demo --csv trajectory.csv
+      # GUI smoke test: opens a window on the Mac for a few seconds, saves a screenshot, exits.
+      - run: ./build/sim-gui --frames 180 --screenshot "$RUNNER_TEMP/cpp-gui.png"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cpp-gui-screenshot
+          path: ${{ runner.temp }}/cpp-gui.png
+          retention-days: 7
 
   rust:
     runs-on: [self-hosted, macOS, ARM64]
-    timeout-minutes: 20
+    timeout-minutes: 30
     defaults:
       run:
         working-directory: rust
@@ -49,3 +56,9 @@ jobs:
       - run: cargo build --release
       - run: cargo test --release
       - run: ./target/release/sim-demo --csv trajectory.csv
+      - run: ./target/release/sim-gui --frames 180 --screenshot "$RUNNER_TEMP/rust-gui.png"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rust-gui-screenshot
+          path: ${{ runner.temp }}/rust-gui.png
+          retention-days: 7
