@@ -1,12 +1,26 @@
 # sim-demo
 
-零依赖的 2D N 体引力仿真 Demo，提供 **C++17（CMake）** 和 **Rust（Cargo）** 两个等价实现。一个"太阳 + 5 颗行星"的玩具太阳系，用 **Velocity Verlet**（辛积分器）推进，并检查能量与动量守恒。两个版本使用相同的初始条件和算法，输出逐位一致。
+2D N 体引力仿真 Demo，提供 **C++17（CMake + raylib/raygui）** 和 **Rust（Cargo + egui）** 两个等价实现，各自包含**图形界面 `sim-gui`** 和命令行 `sim-demo`。仿真核心零依赖；一个"太阳 + 5 颗行星"的玩具太阳系，用 **Velocity Verlet**（辛积分器）推进，并检查能量与动量守恒。两个版本使用相同的初始条件和算法，输出逐位一致。
 
 ## 物理模型（第一性原理）
 
 - 万有引力：`a_i = Σ_j G·m_j·(r_j − r_i) / (|r_j − r_i|² + ε²)^(3/2)`（ε 为软化长度，避免近距奇点）
 - 积分：Velocity Verlet —— 半步速度 → 整步位置 → 重算加速度 → 半步速度。二阶精度、时间可逆、辛结构，所以长期能量不漂移。
 - 验证：总能量 `E = K + U` 相对漂移 ~1e-10；总动量 ~1e-12（初始化时扣除了质心速度）。
+
+## 图形界面（sim-gui）
+
+| 操作 | 效果 |
+|---|---|
+| 左键拖动（空白处） | 弹弓发射一颗新天体，拖动越长初速越大（Rust 版会显示预测轨迹） |
+| 右键 / 中键拖动 | 平移视图 |
+| 滚轮 / 触控板捏合 | 以光标为中心缩放 |
+| 空格 | 播放 / 暂停 |
+| R | 重置视图 |
+
+右侧面板：播放/暂停、单步、重置；速度（每帧物理步数）、步长 dt、尾迹长度滑块；尾迹 / 标签开关；实时统计（时间、FPS、总能量、能量漂移 |dE/E0|、动量、天体数）和能量漂移曲线。
+
+截图模式（CI 冒烟测试用）：`sim-gui --frames 180 --screenshot out.png`
 
 ## 在 macOS 上运行
 
@@ -17,9 +31,10 @@ xcode-select --install          # 提供 Apple Clang（已安装可跳过）
 brew install cmake              # 或从 cmake.org 安装
 cd cpp
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j
+cmake --build build -j          # 首次会从 GitHub 拉取 raylib / raygui
 ctest --test-dir build --output-on-failure
-./build/sim-demo --animate
+./build/sim-gui                 # 图形界面
+./build/sim-demo --animate      # 命令行版
 ```
 
 ### Rust 版本
@@ -29,12 +44,13 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh   # 已安装可�
 cd rust
 cargo build --release
 cargo test --release
-./target/release/sim-demo --animate
+./target/release/sim-gui        # 图形界面
+./target/release/sim-demo --animate   # 命令行版
 ```
 
 Apple Silicon 与 Intel Mac 均可直接构建。
 
-## 参数（两个版本相同）
+## 命令行版参数（两个版本相同）
 
 | 参数 | 默认 | 说明 |
 |---|---|---|

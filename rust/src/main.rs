@@ -1,6 +1,4 @@
-mod render;
-mod sim;
-mod vec2;
+use sim_demo::{render, sim};
 
 use std::fs::File;
 use std::io::{self, BufWriter, Write};

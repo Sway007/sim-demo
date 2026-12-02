@@ -2,10 +2,28 @@
 name = "sim-demo"
 version = "0.1.0"
 edition = "2021"
-description = "Zero-dependency N-body gravity simulation demo (Velocity Verlet)"
+description = "N-body gravity simulation demo (Velocity Verlet) with a CLI and an egui GUI"
 license = "MIT"
+default-run = "sim-demo"
+
+[lib]
+name = "sim_demo"
+path = "src/lib.rs"
+
+[[bin]]
+name = "sim-demo"
+path = "src/main.rs"
+
+[[bin]]
+name = "sim-gui"
+path = "src/bin/sim-gui.rs"
 
 [dependencies]
+# GUI only (the library and the `sim-demo` CLI use none of these).
+# glow (OpenGL) renderer instead of wgpu: works under Xvfb/Mesa and on macOS via CGL.
+eframe = { version = "=0.38.0", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
+egui_plot = "=0.39.0"
+png = "0.18"
 
 [profile.release]
 opt-level = 3

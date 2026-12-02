@@ -10,13 +10,14 @@ use crate::vec2::Vec2;
 
 #[derive(Clone, Debug)]
 pub struct Body {
-    pub name: &'static str,
+    pub name: String,
     pub mass: f64,
     pub pos: Vec2,
     pub vel: Vec2,
     pub glyph: char,
 }
 
+#[derive(Clone)]
 pub struct World {
     pub bodies: Vec<Body>,
     pub g: f64,
@@ -30,6 +31,13 @@ impl World {
         let mut w = Self { acc: vec![Vec2::default(); bodies.len()], bodies, g, softening, time: 0.0 };
         w.acc = w.accelerations();
         w
+    }
+
+    /// Add a body to the world and refresh the cached accelerations, so the next
+    /// Velocity Verlet step sees the new body's gravity (and the forces on it).
+    pub fn add_body(&mut self, body: Body) {
+        self.bodies.push(body);
+        self.acc = self.accelerations();
     }
 
     fn accelerations(&self) -> Vec<Vec2> {
@@ -90,15 +98,15 @@ impl World {
 pub fn solar_system() -> World {
     let g = 1.0;
     let sun_m = 1000.0;
-    let orbit = |name, r: f64, m, glyph| Body {
-        name,
+    let orbit = |name: &str, r: f64, m, glyph| Body {
+        name: name.to_string(),
         mass: m,
         pos: Vec2::new(r, 0.0),
         vel: Vec2::new(0.0, (g * sun_m / r).sqrt()), // circular orbit speed
         glyph,
     };
     let mut bodies = vec![
-        Body { name: "Sun", mass: sun_m, pos: Vec2::default(), vel: Vec2::default(), glyph: '@' },
+        Body { name: "Sun".into(), mass: sun_m, pos: Vec2::default(), vel: Vec2::default(), glyph: '@' },
         orbit("Mercury", 4.0, 0.05, 'm'),
         orbit("Venus", 7.0, 0.8, 'v'),
         orbit("Earth", 10.0, 1.0, 'e'),
@@ -142,8 +150,8 @@ mod tests {
     fn two_body_circular_orbit_keeps_radius() {
         let g = 1.0;
         let bodies = vec![
-            Body { name: "A", mass: 1e6, pos: Vec2::default(), vel: Vec2::default(), glyph: 'A' },
-            Body { name: "B", mass: 1e-6, pos: Vec2::new(10.0, 0.0), vel: Vec2::new(0.0, (1e6f64 / 10.0).sqrt()), glyph: 'B' },
+            Body { name: "A".into(), mass: 1e6, pos: Vec2::default(), vel: Vec2::default(), glyph: 'A' },
+            Body { name: "B".into(), mass: 1e-6, pos: Vec2::new(10.0, 0.0), vel: Vec2::new(0.0, (1e6f64 / 10.0).sqrt()), glyph: 'B' },
         ];
         let mut w = World::new(bodies, g, 0.0);
         for _ in 0..10_000 {
@@ -151,5 +159,29 @@ mod tests {
         }
         let r = (w.bodies[1].pos - w.bodies[0].pos).norm();
         assert!((r - 10.0).abs() < 1e-3, "radius drifted to {r}");
+    }
+
+    #[test]
+    fn add_body_updates_forces() {
+        let mut w = solar_system();
+        let n = w.bodies.len();
+        let probe = Body { name: "Probe".into(), mass: 0.5, pos: Vec2::new(0.0, 12.0), vel: Vec2::new(-9.0, 0.0), glyph: '*' };
+        w.add_body(probe);
+        assert_eq!(w.bodies.len(), n + 1);
+        // Cached accelerations must match a fresh computation, including the new body.
+        let fresh = w.accelerations();
+        assert_eq!(w.acc.len(), n + 1);
+        for (a, b) in w.acc.iter().zip(&fresh) {
+            assert!((*a - *b).norm() < 1e-12);
+        }
+        // The probe is pulled towards the Sun (mostly -y).
+        assert!(w.acc[n].y < -1.0, "probe acceleration {:?}", w.acc[n]);
+        // Energy is still conserved with the extra body.
+        let e0 = w.total_energy();
+        for _ in 0..10_000 {
+            w.step(0.0005);
+        }
+        let rel = ((w.total_energy() - e0) / e0).abs();
+        assert!(rel < 1e-5, "relative energy drift too large: {rel:e}");
     }
 }
