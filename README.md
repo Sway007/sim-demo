@@ -59,4 +59,23 @@ rust/
   src/{vec2,sim,render,main}.rs   同上，测试在 sim.rs 内
 ```
 
-CI（`.github/workflows/ci.yml`）在 macOS Apple Silicon、macOS Intel、Linux 上分别构建、测试、运行两个版本，并上传可执行文件与轨迹 CSV。
+## CI：用本地 Mac 作为 self-hosted runner
+
+`.github/workflows/ci.yml` 跑在注册到本仓库的 Mac 上（标签 `self-hosted, macOS, ARM64`），每次 push 到 `main` 或手动触发时，在 Mac 上构建、测试、运行 C++ 和 Rust 两个版本。自托管 runner 不消耗 GitHub Actions 计费分钟。
+
+在 Mac 上注册并启动 runner：
+
+1. 打开 https://github.com/Sway007/sim-demo/settings/actions/runners/new ，复制 "Configure" 步骤里 `--token` 后面的值（1 小时内有效）。
+2. 在本仓库目录执行：
+
+   ```bash
+   RUNNER_TOKEN=<token> ./scripts/setup-mac-runner.sh
+   ```
+
+   runner 安装在 `~/actions-runner-sim-demo`，前台运行，Ctrl+C 停止；之后再执行 `./scripts/setup-mac-runner.sh`（不需要 token）即可重新启动。
+3. 在 Actions 页手动运行 **Runner hello** 确认 runner 在线，再运行 **CI (Mac runner)**。
+
+说明：
+- runner 只主动连出到 GitHub，不开放任何端口。
+- 工作流不响应 `pull_request`，PR 里的代码不会自动在 Mac 上执行。
+- Intel Mac 的 runner 标签是 `X64`，需要把工作流里的 `ARM64` 改成 `X64`。
