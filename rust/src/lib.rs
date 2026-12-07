@@ -1,7 +1,9 @@
 //! N-body gravity simulation core shared by the `sim-demo` CLI and the `sim-gui` GUI,
-//! plus the 3D world and game rules of the `orbit-game` mini-game.
+//! plus the 3D world (`sim3d`), the Kronos battlefield (`arena`) and the game rules
+//! (`combat`) of the `orbit-game` cockpit shooter "Orbit Hunter".
 
-pub mod courier;
+pub mod arena;
+pub mod combat;
 pub mod render;
 pub mod sim;
 pub mod sim3d;
