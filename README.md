@@ -1,6 +1,6 @@
 # sim-demo
 
-2D N 体引力仿真 Demo，提供 **C++17（CMake + raylib/raygui）** 和 **Rust（Cargo + egui）** 两个等价实现，各自包含**图形界面 `sim-gui`** 和命令行 `sim-demo`。仿真核心零依赖；一个"太阳 + 5 颗行星"的玩具太阳系，用 **Velocity Verlet**（辛积分器）推进，并检查能量与动量守恒。两个版本使用相同的初始条件和算法，输出逐位一致。
+N 体引力仿真 Demo（Rust）：包含 **3D 小游戏 `orbit-game`**、**2D 图形界面 `sim-gui`** 和命令行 `sim-demo`。仿真核心零依赖；一个"太阳 + 5 颗行星"的玩具太阳系，用 **Velocity Verlet**（辛积分器）推进，并检查能量与动量守恒。
 
 ## 物理模型（第一性原理）
 
@@ -12,7 +12,7 @@
 
 | 操作 | 效果 |
 |---|---|
-| 左键拖动（空白处） | 弹弓发射一颗新天体，拖动越长初速越大（Rust 版会显示预测轨迹） |
+| 左键拖动（空白处） | 弹弓发射一颗新天体，拖动越长初速越大，并显示预测轨迹 |
 | 右键 / 中键拖动 | 平移视图 |
 | 滚轮 / 触控板捏合 | 以光标为中心缩放 |
 | 空格 | 播放 / 暂停 |
@@ -24,33 +24,18 @@
 
 ## 在 macOS 上运行
 
-### C++ 版本
-
-```bash
-xcode-select --install          # 提供 Apple Clang（已安装可跳过）
-brew install cmake              # 或从 cmake.org 安装
-cd cpp
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j          # 首次会从 GitHub 拉取 raylib / raygui
-ctest --test-dir build --output-on-failure
-./build/sim-gui                 # 图形界面
-./build/sim-demo --animate      # 命令行版
-```
-
-### Rust 版本
-
 ```bash
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh   # 已安装可跳过
 cd rust
 cargo build --release
 cargo test --release
-./target/release/sim-gui        # 图形界面
+./target/release/sim-gui        # 2D 图形界面
 ./target/release/sim-demo --animate   # 命令行版
 ```
 
 Apple Silicon 与 Intel Mac 均可直接构建。
 
-## 命令行版参数（两个版本相同）
+## 命令行版参数
 
 | 参数 | 默认 | 说明 |
 |---|---|---|
@@ -63,21 +48,20 @@ Apple Silicon 与 Intel Mac 均可直接构建。
 ## 目录结构
 
 ```
-cpp/
-  CMakeLists.txt
-  src/vec2.hpp           二维向量
-  src/sim.hpp|cpp        受力、积分、能量/动量、初始条件
-  src/render.hpp|cpp     ASCII 渲染
-  src/main.cpp           CLI
-  tests/test_sim.cpp     单元测试（ctest）
 rust/
   Cargo.toml
-  src/{vec2,sim,render,main}.rs   同上，测试在 sim.rs 内
+  src/lib.rs             库入口
+  src/vec2.rs            二维向量
+  src/sim.rs             受力、积分、能量/动量、初始条件 + 单元测试
+  src/render.rs          ASCII 渲染
+  src/main.rs            CLI（sim-demo）
+  src/bin/sim-gui.rs     2D 图形界面（eframe/egui）
+docs/GAME_DESIGN.md      3D 游戏设计文档
 ```
 
 ## CI：用本地 Mac 作为 self-hosted runner
 
-`.github/workflows/ci.yml` 跑在注册到本仓库的 Mac 上（标签 `self-hosted, macOS, ARM64`），每次 push 到 `main` 或手动触发时，在 Mac 上构建、测试、运行 C++ 和 Rust 两个版本。自托管 runner 不消耗 GitHub Actions 计费分钟。
+`.github/workflows/ci.yml` 跑在注册到本仓库的 Mac 上（标签 `self-hosted, macOS, ARM64`），每次 push 到 `main` 或手动触发时，在 Mac 上构建、测试、运行，并对图形程序做截图冒烟测试。自托管 runner 不消耗 GitHub Actions 计费分钟。
 
 在 Mac 上注册并启动 runner：
 

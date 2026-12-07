@@ -13,30 +13,6 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  cpp:
-    runs-on: [self-hosted, macOS, ARM64]
-    timeout-minutes: 30
-    defaults:
-      run:
-        working-directory: cpp
-    steps:
-      - uses: actions/checkout@v4
-      - name: Toolchain
-        run: |
-          command -v cmake >/dev/null || brew install cmake
-          c++ --version | head -1
-          cmake --version | head -1
-      - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-      - run: cmake --build build -j
-      - run: ctest --test-dir build --output-on-failure
-      - run: ./build/sim-demo --csv trajectory.csv
-      # GUI smoke test: opens a window on the Mac for a few seconds, saves a screenshot, exits.
-      - name: GUI smoke test (screenshot kept on this Mac)
-        run: |
-          OUT="$HOME/sim-demo-ci/run-${{ github.run_number }}"; mkdir -p "$OUT"
-          ./build/sim-gui --frames 180 --screenshot "$OUT/cpp-gui.png"
-          for L in 1 2 3; do ./build/orbit-game --demo --level $L --frames 300 --screenshot "$OUT/cpp-game-L$L.png"; done
-
   rust:
     runs-on: [self-hosted, macOS, ARM64]
     timeout-minutes: 30

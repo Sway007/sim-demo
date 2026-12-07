@@ -10,5 +10,4 @@ jobs:
       - run: |
           echo "runner ok on $(uname -sm), macOS $(sw_vers -productVersion)"
           echo "c++:   $(c++ --version 2>/dev/null | head -1 || echo none)"
-          echo "cmake: $(cmake --version 2>/dev/null | head -1 || echo none)"
           echo "cargo: $( (cargo --version || ~/.cargo/bin/cargo --version) 2>/dev/null || echo none)"

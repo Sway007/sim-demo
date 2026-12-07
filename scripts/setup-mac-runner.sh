@@ -21,9 +21,8 @@ case "$(uname -m)" in
   *) echo "Unsupported arch $(uname -m)"; exit 1 ;;
 esac
 
-# Build tools the CI needs.
+# Build tools the CI needs (Rust is installed by the workflow if missing).
 xcode-select -p >/dev/null 2>&1 || { echo "Installing Xcode Command Line Tools; re-run this script when done."; xcode-select --install; exit 1; }
-command -v cmake >/dev/null || { command -v brew >/dev/null && brew install cmake || echo "WARN: install cmake (brew install cmake)"; }
 
 mkdir -p "$DIR" && cd "$DIR"
 
