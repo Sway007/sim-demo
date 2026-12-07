@@ -6,16 +6,21 @@
 //! predicted arc). Game rules live in `sim_demo::combat`, the battlefield in
 //! `sim_demo::arena`; this file is rendering and input. Spec: docs/GAME_DESIGN.md.
 //!
-//! Screenshot / CI mode: `orbit-game --demo --frames N --screenshot out.png [--level K]`.
+//! Two camera modes (V): the cockpit, and a third-person chase camera with
+//! free look (Alt / middle mouse) and zoom (wheel); see `sim_demo::camera`.
+//!
+//! Screenshot / CI mode: `orbit-game --demo --frames N --screenshot out.png [--level K] [--view chase]`.
 
 use std::f32::consts::PI;
 
-use macroquad::miniquad::{self, BlendFactor, BlendState, Equation};
+use macroquad::miniquad::{self, BlendFactor, BlendState, BlendValue, Equation};
 use macroquad::prelude::*;
 use sim_demo::arena::{self, KRONOS, LOST_GRACE, LOST_RADIUS, TIME_SCALE};
+use sim_demo::camera::{CameraRig, Pose, ViewMode, CONVERGE, ZOOM_MAX, ZOOM_MIN};
 use sim_demo::combat::{
     self, autopilot, Controls, DeathCause, EnemyKind, Event, Forecast, Game, Phase, PickupKind, BLAST_RADIUS,
-    FUEL_MAX, HULL_MAX, SHIELD_MAX, TORPEDO_PREDICT_STEPS, TORPEDO_SPEED,
+    FUEL_MAX, GUNSHIP_BARRELS, GUN_PORTS, HULL_MAX, MAIN_THRUST, RCS_THRUST, SHIELD_MAX, TORPEDO_PORT,
+    TORPEDO_PREDICT_STEPS, TORPEDO_SPEED,
 };
 use sim_demo::sim3d::World3;
 use sim_demo::vec3::Vec3 as V3;
@@ -24,7 +29,8 @@ use sim_demo::vec3::Vec3 as V3;
 // Command line
 
 const USAGE: &str = "\
-Usage: orbit-game [--demo] [--level K] [--frames N] [--screenshot out.png] [--title]
+Usage: orbit-game [--demo] [--level K] [--view cockpit|chase] [--zoom Z] [--closeup]
+                  [--frames N] [--screenshot out.png] [--title]
 
 Orbit Hunter: a first-person cockpit space shooter in a real N-body gravity field.
 
@@ -34,6 +40,12 @@ Options:
                        the torpedo prediction arc from frame 70 and launches a
                        torpedo at frame 120. The mouse is never grabbed.
   --level K            Start at wave K (1-3, default 1).
+  --view MODE          Initial camera: cockpit (first person, default) or chase
+                       (third person). In --demo the chase camera is offset
+                       a little to the side so the ship and its beams show.
+  --zoom Z             Chase camera distance in ship lengths (1.5-12, default 3.2).
+  --closeup            Screenshot aid: film the gunship (else the nearest enemy)
+                       from close by instead of the player's camera.
   --frames N           Run N frames, then exit (prints a one-line status).
   --screenshot PATH    Save the window (physical pixels) as PNG after the
                        last frame (implies --frames 300 if not given).
@@ -42,7 +54,9 @@ Options:
 
 Controls: mouse look (pitch / yaw), Q/E roll, W/S main engine, A/D and
 Space/Ctrl RCS, X brake to a circular orbit, left mouse laser, right mouse
-hold = torpedo arc / release = launch, Tab release / lock mouse, M mouse mode
+hold = torpedo arc / release = launch, V cockpit / third-person view, Alt or
+middle mouse (held, third person) free look around the ship, wheel zoom,
+H orbital attitude hold on / off, Tab release / lock mouse, M mouse mode
 (locked / virtual stick), P/Esc pause, R restart, Enter start / next wave.";
 
 #[derive(Clone, Debug)]
@@ -51,10 +65,13 @@ struct Args {
     level: usize,
     frames: Option<u64>,
     screenshot: Option<String>,
+    view: ViewMode,
+    zoom: Option<f64>,
+    closeup: bool,
 }
 
 fn parse_args() -> Args {
-    let mut a = Args { demo: false, level: 1, frames: None, screenshot: None };
+    let mut a = Args { demo: false, level: 1, frames: None, screenshot: None, view: ViewMode::Cockpit, zoom: None, closeup: false };
     let mut it = std::env::args().skip(1);
     let fail = |msg: String| -> ! {
         eprintln!("{msg}\n\n{USAGE}");
@@ -74,6 +91,21 @@ fn parse_args() -> Args {
             }
             "--frames" => a.frames = Some(val().parse().unwrap_or_else(|_| fail("--frames <N>".into()))),
             "--screenshot" => a.screenshot = Some(val()),
+            "--view" => {
+                a.view = match val().as_str() {
+                    "cockpit" => ViewMode::Cockpit,
+                    "chase" => ViewMode::Chase,
+                    _ => fail("--view must be cockpit or chase".into()),
+                }
+            }
+            "--closeup" => a.closeup = true,
+            "--zoom" => {
+                let z: f64 = val().parse().unwrap_or_else(|_| fail("--zoom <ship lengths>".into()));
+                if !(ZOOM_MIN..=ZOOM_MAX).contains(&z) {
+                    fail(format!("--zoom must be within {ZOOM_MIN}..{ZOOM_MAX}"));
+                }
+                a.zoom = Some(z);
+            }
             "-h" | "--help" => {
                 println!("{USAGE}");
                 std::process::exit(0);
@@ -121,6 +153,7 @@ varying lowp vec4 v_color;
 varying mediump vec3 v_normal;
 varying mediump vec3 v_pos;
 varying lowp float v_emit;
+varying mediump vec2 v_uv;
 
 uniform mat4 Model;
 uniform mat4 Projection;
@@ -132,10 +165,13 @@ void main() {
     v_normal = normal.xyz;
     v_emit = normal.w;
     v_pos = wp.xyz;
+    v_uv = texcoord;
 }"#;
 
-/// Lambert diffuse from a distant star (parallel light), a little Blinn
-/// specular and an atmosphere-like rim; `normal.w` = emissive factor.
+/// Lambert diffuse from a distant star (parallel light), Blinn specular and an
+/// atmosphere-like rim; `normal.w` = emissive factor. Models pass a gloss in
+/// `uv.x` (sharper, stronger highlight: canopy, metal) and a fill-light amount
+/// in `uv.y` (so hard-surface details stay readable on the night side).
 const LIT_FS: &str = r#"#version 100
 precision mediump float;
 
@@ -143,6 +179,7 @@ varying lowp vec4 v_color;
 varying mediump vec3 v_normal;
 varying mediump vec3 v_pos;
 varying lowp float v_emit;
+varying mediump vec2 v_uv;
 
 uniform vec3 LightDir;
 uniform vec3 CamPos;
@@ -151,13 +188,35 @@ void main() {
     vec3 n = normalize(v_normal);
     vec3 l = normalize(LightDir);
     vec3 v = normalize(CamPos - v_pos);
+    float gloss = v_uv.x;
+    float fill = v_uv.y;
     float diff = max(dot(n, l), 0.0);
     float rim = pow(1.0 - max(dot(n, v), 0.0), 3.0);
     vec3 h = normalize(l + v);
-    float spec = diff > 0.0 ? pow(max(dot(n, h), 0.0), 40.0) * 0.3 : 0.0;
+    float spec = diff > 0.0 ? pow(max(dot(n, h), 0.0), 40.0 + 160.0 * gloss) * (0.3 + 1.6 * gloss) : 0.0;
     vec3 base = v_color.rgb;
-    vec3 lit = base * (0.045 + 1.1 * diff) + vec3(spec) + base * rim * (0.22 + 0.6 * diff);
+    // fill: a dim blue sky light from the opposite side plus a little ambient
+    float sky = max(dot(n, -l), 0.0) * 0.10 + 0.07;
+    vec3 lit = base * (0.045 + fill * sky + 1.1 * diff) + vec3(spec)
+        + base * rim * (0.22 + 0.6 * diff) + vec3(0.25, 0.42, 0.65) * rim * fill * (0.15 + 0.35 * gloss);
     gl_FragColor = vec4(mix(lit, base, v_emit), 1.0);
+}"#;
+
+/// Additive energy shield: bright at grazing angles, per-vertex shimmer in alpha.
+const SHIELD_FS: &str = r#"#version 100
+precision mediump float;
+
+varying lowp vec4 v_color;
+varying mediump vec3 v_normal;
+varying mediump vec3 v_pos;
+
+uniform vec3 CamPos;
+
+void main() {
+    vec3 n = normalize(v_normal);
+    vec3 v = normalize(CamPos - v_pos);
+    float rim = pow(1.0 - abs(dot(n, v)), 2.0);
+    gl_FragColor = vec4(v_color.rgb * (v_color.a * (0.12 + 1.4 * rim)), 1.0);
 }"#;
 
 const FX_VS: &str = r#"#version 100
@@ -204,10 +263,25 @@ void main() {
     gl_FragColor = vec4(v_color.rgb * (v_color.a * a), 1.0);
 }"#;
 
+/// Alpha-blended soft puff (smoke can darken what is behind it).
+const SMOKE_FS: &str = r#"#version 100
+precision mediump float;
+
+varying lowp vec4 v_color;
+varying mediump vec2 v_uv;
+
+void main() {
+    vec2 d = v_uv * 2.0 - 1.0;
+    float f = clamp(1.0 - length(d), 0.0, 1.0);
+    gl_FragColor = vec4(v_color.rgb, v_color.a * f * f);
+}"#;
+
 struct Materials {
     lit: Material,
     glow: Material,
     line: Material,
+    shield: Material,
+    smoke: Material,
 }
 
 fn load_materials() -> Materials {
@@ -240,7 +314,31 @@ fn load_materials() -> Materials {
         MaterialParams { pipeline_params: additive, ..Default::default() },
     )
     .unwrap_or_else(|e| panic!("line shader: {e:?}"));
-    Materials { lit, glow, line }
+    let shield = load_material(
+        ShaderSource::Glsl { vertex: LIT_VS, fragment: SHIELD_FS },
+        MaterialParams {
+            pipeline_params: additive,
+            uniforms: vec![UniformDesc::new("CamPos", UniformType::Float3)],
+            ..Default::default()
+        },
+    )
+    .unwrap_or_else(|e| panic!("shield shader: {e:?}"));
+    let alpha = PipelineParams {
+        depth_test: Comparison::LessOrEqual,
+        depth_write: false,
+        color_blend: Some(BlendState::new(
+            Equation::Add,
+            BlendFactor::Value(BlendValue::SourceAlpha),
+            BlendFactor::OneMinusValue(BlendValue::SourceAlpha),
+        )),
+        ..Default::default()
+    };
+    let smoke = load_material(
+        ShaderSource::Glsl { vertex: FX_VS, fragment: SMOKE_FS },
+        MaterialParams { pipeline_params: alpha, ..Default::default() },
+    )
+    .unwrap_or_else(|e| panic!("smoke shader: {e:?}"));
+    Materials { lit, glow, line, shield, smoke }
 }
 
 // ---------------------------------------------------------------------------
@@ -585,6 +683,19 @@ struct Particle {
     col: Color,
 }
 
+/// A tumbling hull fragment after a kill (falls in the gravity field, cools down).
+struct Debris {
+    pos: Vec3,
+    vel: Vec3,
+    axis: Vec3,
+    angle: f32,
+    spin: f32,
+    size: f32,
+    age: f32,
+    life: f32,
+    model: usize,
+}
+
 /// Expanding fireball + shock ring.
 struct Blast {
     pos: Vec3,
@@ -606,60 +717,439 @@ struct Toast {
     age: f32,
 }
 
-/// Drone mesh in local coordinates (+X towards the player, +Y left, +Z up).
-fn drone_tris() -> Vec<(Vec3, Vec3, Vec3, Vec3, Color)> {
-    let hull = rgba(0.58, 0.60, 0.66, 1.0);
-    let plate = rgba(0.78, 0.30, 0.22, 1.0);
-    let mut v = Vec::new();
-    // four swept fins in an X
+// ---------------------------------------------------------------------------
+// Procedural low-poly models (built once at start-up, flat shaded)
+//
+// Model space: +X forward (nose / towards the target), +Y and +Z the other two
+// axes. The player's ship uses (forward, right, up) like `combat::Attitude`, so
+// `combat::GUN_PORTS` / `TORPEDO_PORT` are directly the barrel and tube muzzles.
+
+/// Surface material of a model triangle.
+#[derive(Clone, Copy)]
+struct Mtl {
+    col: Color,
+    emit: f32,
+    gloss: f32,
+}
+
+const fn mtl(r: f32, g: f32, b: f32, gloss: f32) -> Mtl {
+    Mtl { col: Color { r, g, b, a: 1.0 }, emit: 0.0, gloss }
+}
+
+const fn hot(r: f32, g: f32, b: f32) -> Mtl {
+    Mtl { col: Color { r, g, b, a: 1.0 }, emit: 1.0, gloss: 0.0 }
+}
+
+#[derive(Clone, Copy)]
+struct MVert {
+    p: Vec3,
+    n: Vec3,
+    m: Mtl,
+}
+
+/// Triangle soup with one normal per triangle (hard-surface look).
+#[derive(Default)]
+struct Model {
+    v: Vec<MVert>,
+}
+
+/// Regular polygon profile (unit radius) for lofts, rotated by `rot` radians.
+fn ngon(k: usize, rot: f32) -> Vec<Vec2> {
+    (0..k).map(|i| Vec2::from_angle(rot + 2.0 * PI * i as f32 / k as f32)).collect()
+}
+
+/// Beveled box cross-section (y right, z up), width 2 x height 2.
+fn bevel_profile(bev_y: f32, bev_z: f32) -> Vec<Vec2> {
+    vec![
+        vec2(1.0, bev_z),
+        vec2(bev_y, 1.0),
+        vec2(-bev_y, 1.0),
+        vec2(-1.0, bev_z),
+        vec2(-1.0, -bev_z),
+        vec2(-bev_y, -1.0),
+        vec2(bev_y, -1.0),
+        vec2(1.0, -bev_z),
+    ]
+}
+
+impl Model {
+    fn tris(&self) -> usize {
+        self.v.len() / 3
+    }
+
+    /// Flat triangle; the normal points away from `inside`.
+    fn tri(&mut self, a: Vec3, b: Vec3, c: Vec3, inside: Vec3, m: Mtl) {
+        let mut n = (b - a).cross(c - a).normalize_or_zero();
+        if n == Vec3::ZERO {
+            return;
+        }
+        if n.dot((a + b + c) / 3.0 - inside) < 0.0 {
+            n = -n;
+        }
+        for p in [a, b, c] {
+            self.v.push(MVert { p, n, m });
+        }
+    }
+
+    fn quad(&mut self, a: Vec3, b: Vec3, c: Vec3, d: Vec3, inside: Vec3, m: Mtl) {
+        self.tri(a, b, c, inside, m);
+        self.tri(a, c, d, inside, m);
+    }
+
+    /// Loft along X through rings `[x, y, z, sy, sz]` (centre and half sizes) of a
+    /// unit `profile`; `mt(ring, segment)` picks each panel's material. Optional
+    /// end caps on the first / last ring.
+    fn loft(
+        &mut self,
+        rings: &[[f32; 5]],
+        profile: &[Vec2],
+        cap_first: Option<Mtl>,
+        cap_last: Option<Mtl>,
+        mt: impl Fn(usize, usize) -> Mtl,
+    ) {
+        let pt = |r: &[f32; 5], p: Vec2| vec3(r[0], r[1] + r[3] * p.x, r[2] + r[4] * p.y);
+        let ctr = |r: &[f32; 5]| vec3(r[0], r[1], r[2]);
+        let k = profile.len();
+        for i in 0..rings.len() - 1 {
+            let (r0, r1) = (&rings[i], &rings[i + 1]);
+            let inside = (ctr(r0) + ctr(r1)) * 0.5;
+            for s in 0..k {
+                let (p0, p1) = (profile[s], profile[(s + 1) % k]);
+                self.quad(pt(r0, p0), pt(r0, p1), pt(r1, p1), pt(r1, p0), inside, mt(i, s));
+            }
+        }
+        let n = rings.len();
+        for (cap, ri, other) in [(cap_first, 0, 1), (cap_last, n - 1, n - 2)] {
+            if let Some(m) = cap {
+                let r = &rings[ri];
+                let c = ctr(r);
+                let inside = c + (ctr(&rings[other]) - c) * 0.5;
+                for s in 0..k {
+                    self.tri(c, pt(r, profile[s]), pt(r, profile[(s + 1) % k]), inside, m);
+                }
+            }
+        }
+    }
+
+    /// Flat plate: `outline` (star-shaped around its centroid) in the plane
+    /// spanned by `ax`, `ay` at `origin`, extruded `thick` along the normal.
+    fn slab(&mut self, outline: &[Vec2], origin: Vec3, ax: Vec3, ay: Vec3, thick: f32, face: Mtl, edge: Mtl) {
+        let n = ax.cross(ay).normalize() * (thick * 0.5);
+        let w = |p: Vec2| origin + ax * p.x + ay * p.y;
+        let c = w(outline.iter().copied().sum::<Vec2>() / outline.len() as f32);
+        let k = outline.len();
+        let convex = k <= 4; // triangles and the (convex) quads used here: fan from a corner
+        for s in 0..k {
+            let (a, b) = (w(outline[s]), w(outline[(s + 1) % k]));
+            if !convex {
+                self.tri(c + n, a + n, b + n, c, face);
+                self.tri(c - n, a - n, b - n, c, face);
+            } else if s >= 1 && s + 1 < k {
+                let o = w(outline[0]);
+                self.tri(o + n, a + n, b + n, c, face);
+                self.tri(o - n, a - n, b - n, c, face);
+            }
+            self.quad(a + n, b + n, b - n, a - n, c, edge);
+        }
+    }
+}
+
+// Player livery
+const GRAPHITE: Mtl = mtl(0.17, 0.18, 0.20, 0.45);
+const GRAPHITE_DK: Mtl = mtl(0.10, 0.105, 0.12, 0.35);
+const LIVERY_WHITE: Mtl = mtl(0.86, 0.88, 0.90, 0.55);
+const ACCENT: Mtl = mtl(0.10, 0.72, 0.95, 0.5);
+const CANOPY: Mtl = mtl(0.05, 0.09, 0.14, 1.0);
+const TITANIUM: Mtl = mtl(0.38, 0.38, 0.40, 0.8);
+const GUNMETAL: Mtl = mtl(0.22, 0.23, 0.25, 0.7);
+const NOZZLE_HOT: Mtl = hot(0.75, 0.95, 1.0);
+
+/// Nozzle centres of the player's ship (forward, right, up).
+const NOZZLES: [(f64, f64, f64); 2] = [(-0.30, -0.048, -0.014), (-0.30, 0.048, -0.014)];
+/// Navigation lights: left wingtip (red), right wingtip (green), tail strobe.
+const NAV_LEFT: (f64, f64, f64) = (-0.075, -0.276, -0.014);
+const NAV_RIGHT: (f64, f64, f64) = (-0.075, 0.276, -0.014);
+const NAV_TAIL: (f64, f64, f64) = (-0.235, 0.0, 0.035);
+
+/// The player's fighter: tapered beveled fuselage, glossy canopy, swept wings
+/// with wingtip rails, twin canted fins, recessed twin engine nacelles, two gun
+/// pods whose muzzles sit at `GUN_PORTS` and a ventral torpedo tube at
+/// `TORPEDO_PORT`. About 0.64 long (nose 0.345, nozzles -0.30).
+fn build_fighter() -> Model {
+    let mut m = Model::default();
+    let oct = bevel_profile(0.55, 0.35);
+    // fuselage: white nose top, cyan side stripe, graphite elsewhere, darker belly
+    let fus = [
+        [0.345, 0.0, -0.004, 0.004, 0.003],
+        [0.30, 0.0, -0.002, 0.022, 0.018],
+        [0.22, 0.0, 0.0, 0.040, 0.032],
+        [0.12, 0.0, 0.002, 0.056, 0.044],
+        [0.00, 0.0, 0.0, 0.066, 0.050],
+        [-0.12, 0.0, 0.0, 0.074, 0.050],
+        [-0.22, 0.0, -0.002, 0.072, 0.046],
+        [-0.26, 0.0, -0.004, 0.064, 0.040],
+    ];
+    m.loft(&fus, &oct, None, Some(GRAPHITE_DK), |ring, seg| match seg {
+        0..=2 if ring <= 3 => LIVERY_WHITE,
+        1 if ring == 4 => LIVERY_WHITE,
+        3 | 7 if (2..=5).contains(&ring) => ACCENT,
+        4..=6 => GRAPHITE_DK,
+        _ => GRAPHITE,
+    });
+    // canopy: glossy dark glass with a graphite frame ring
+    let canopy = [
+        [0.20, 0.0, 0.028, 0.004, 0.003],
+        [0.15, 0.0, 0.040, 0.026, 0.020],
+        [0.07, 0.0, 0.048, 0.034, 0.028],
+        [-0.01, 0.0, 0.046, 0.030, 0.024],
+        [-0.06, 0.0, 0.038, 0.012, 0.010],
+    ];
+    m.loft(&canopy, &oct, None, Some(GRAPHITE), |ring, _| if ring == 2 { mtl(0.07, 0.12, 0.18, 1.0) } else { CANOPY });
+    for s in [-1.0f32, 1.0] {
+        let y = |v: f32| v * s;
+        // swept wing
+        let wing = [vec2(0.04, y(0.06)), vec2(-0.15, y(0.27)), vec2(-0.21, y(0.27)), vec2(-0.21, y(0.07))];
+        m.slab(&wing, vec3(0.0, 0.0, -0.014), Vec3::X, Vec3::Y, 0.012, GRAPHITE, LIVERY_WHITE);
+        // wing root extension carrying the gun pod
+        let strake = [vec2(0.16, y(0.04)), vec2(0.06, y(0.125)), vec2(-0.02, y(0.125)), vec2(0.02, y(0.06))];
+        m.slab(&strake, vec3(0.0, 0.0, -0.012), Vec3::X, Vec3::Y, 0.010, GRAPHITE, GRAPHITE_DK);
+        // gun pod and barrel (muzzle = GUN_PORTS)
+        let gy = y(0.125);
+        let gz = -0.012;
+        let hex = ngon(6, 0.0);
+        m.loft(
+            &[[0.10, gy, gz, 0.014, 0.014], [0.03, gy, gz, 0.018, 0.018], [-0.04, gy, gz, 0.016, 0.016], [-0.07, gy, gz, 0.006, 0.006]],
+            &hex,
+            Some(GUNMETAL),
+            None,
+            |r, _| if r == 0 { LIVERY_WHITE } else { GRAPHITE },
+        );
+        m.loft(
+            &[[GUN_PORTS[0].0 as f32 + 0.005, gy, gz, 0.0065, 0.0065], [0.10, gy, gz, 0.0065, 0.0065]],
+            &hex,
+            Some(mtl(0.02, 0.02, 0.02, 0.0)),
+            None,
+            |_, _| TITANIUM,
+        );
+        // wingtip rail with an accent tip (the nav light sits on its nose)
+        let ty = y(0.274);
+        m.loft(
+            &[[-0.06, ty, -0.014, 0.004, 0.004], [-0.09, ty, -0.014, 0.011, 0.011], [-0.22, ty, -0.014, 0.011, 0.011], [-0.245, ty, -0.014, 0.005, 0.005]],
+            &hex,
+            None,
+            None,
+            |r, _| if r == 0 { ACCENT } else { LIVERY_WHITE },
+        );
+        // twin canted fins (20 degrees outwards) with accent tips
+        let cant = 20f32.to_radians();
+        let fy = vec3(0.0, cant.sin() * s, cant.cos());
+        let fin = [vec2(-0.10, 0.0), vec2(-0.1846, 0.11), vec2(-0.2458, 0.11), vec2(-0.25, 0.0)];
+        let tip = [vec2(-0.1846, 0.11), vec2(-0.20, 0.13), vec2(-0.245, 0.13), vec2(-0.2458, 0.11)];
+        let root = vec3(0.0, y(0.05), 0.03);
+        m.slab(&fin, root, Vec3::X, fy, 0.008, GRAPHITE, GRAPHITE_DK);
+        m.slab(&tip, root, Vec3::X, fy, 0.008, ACCENT, ACCENT);
+        // engine nacelle, titanium nozzle and the hot core inside it
+        let ny = NOZZLES[0].1.abs() as f32 * s;
+        let nz = NOZZLES[0].2 as f32;
+        let oct8 = ngon(8, PI / 8.0);
+        m.loft(
+            &[[-0.06, ny, nz, 0.010, 0.010], [-0.10, ny, nz, 0.030, 0.030], [-0.24, ny, nz, 0.033, 0.033], [-0.272, ny, nz, 0.031, 0.031]],
+            &oct8,
+            None,
+            None,
+            |r, seg| if r == 1 && seg < 4 { GRAPHITE } else { GRAPHITE_DK },
+        );
+        m.loft(&[[-0.272, ny, nz, 0.031, 0.031], [-0.30, ny, nz, 0.026, 0.026]], &oct8, None, None, |_, _| TITANIUM);
+        m.loft(&[[-0.274, ny, nz, 0.024, 0.024], [-0.292, ny, nz, 0.022, 0.022]], &oct8, None, Some(NOZZLE_HOT), |_, _| mtl(0.5, 0.75, 0.9, 0.0));
+    }
+    // ventral torpedo tube (muzzle = TORPEDO_PORT)
+    let tz = TORPEDO_PORT.1 as f32 + 0.008;
+    m.loft(
+        &[[TORPEDO_PORT.0 as f32, 0.0, tz, 0.014, 0.014], [0.05, 0.0, tz, 0.016, 0.016], [-0.03, 0.0, tz + 0.01, 0.006, 0.006]],
+        &ngon(6, PI / 6.0),
+        Some(mtl(0.02, 0.02, 0.02, 0.0)),
+        None,
+        |r, _| if r == 0 { GRAPHITE_DK } else { GRAPHITE },
+    );
+    m
+}
+
+const DRONE_PLATE: Mtl = mtl(0.46, 0.48, 0.53, 0.6);
+const DRONE_DARK: Mtl = mtl(0.20, 0.20, 0.24, 0.5);
+const HOSTILE_RED: Mtl = mtl(0.72, 0.14, 0.10, 0.5);
+const DRONE_EYE: Mtl = hot(1.0, 0.18, 0.08);
+/// Drone thruster positions (model space; +X faces the player).
+const DRONE_THRUSTERS: [(f32, f32, f32); 4] = [(-0.245, 0.085, 0.0), (-0.245, -0.085, 0.0), (-0.245, 0.0, 0.085), (-0.245, 0.0, -0.085)];
+
+/// Hostile drone (radius ~0.3): faceted armoured hexagonal core with a glowing
+/// red eye, four spiky fins, a broken armour ring and four small thrusters.
+fn build_drone() -> Model {
+    let mut m = Model::default();
+    let hex = ngon(6, PI / 6.0);
+    m.loft(
+        &[
+            [0.17, 0.0, 0.0, 0.075, 0.075],
+            [0.13, 0.0, 0.0, 0.13, 0.13],
+            [0.03, 0.0, 0.0, 0.165, 0.165],
+            [-0.09, 0.0, 0.0, 0.15, 0.15],
+            [-0.17, 0.0, 0.0, 0.085, 0.085],
+            [-0.20, 0.0, 0.0, 0.03, 0.03],
+        ],
+        &hex,
+        Some(DRONE_DARK),
+        Some(DRONE_DARK),
+        |r, seg| match r {
+            0 => HOSTILE_RED,
+            1 | 2 => {
+                if seg % 2 == 0 {
+                    DRONE_PLATE
+                } else {
+                    DRONE_DARK
+                }
+            }
+            _ => DRONE_DARK,
+        },
+    );
+    // the eye: an emissive lens just proud of the front face
+    m.loft(&[[0.172, 0.0, 0.0, 0.05, 0.05], [0.18, 0.0, 0.0, 0.035, 0.035]], &hex, None, Some(DRONE_EYE), |_, _| DRONE_EYE);
     for k in 0..4 {
         let a = PI / 4.0 + k as f32 * PI / 2.0;
         let d = vec3(0.0, a.cos(), a.sin());
-        let root_f = vec3(0.10, 0.0, 0.0) + d * 0.12;
-        let root_b = vec3(-0.14, 0.0, 0.0) + d * 0.12;
-        let tip = vec3(-0.22, 0.0, 0.0) + d * 0.42;
-        let side = vec3(0.0, -a.sin(), a.cos()) * 0.012;
-        let col = if k % 2 == 0 { hull } else { plate };
-        v.push((root_f + side, tip + side, root_b + side, root_f - side * 50.0, col));
-        v.push((root_f - side, tip - side, root_b - side, root_f + side * 50.0, col));
+        let spike = [vec2(0.08, 0.12), vec2(-0.07, 0.40), vec2(-0.12, 0.12)];
+        let col = if k % 2 == 0 { DRONE_PLATE } else { HOSTILE_RED };
+        m.slab(&spike, Vec3::ZERO, Vec3::X, d, 0.016, col, DRONE_DARK);
+        // armour ring segment between two spikes (annular sector in the YZ plane)
+        let c = a + PI / 4.0;
+        let ring: Vec<Vec2> = [(0.24, -0.42), (0.30, -0.42), (0.30, 0.0), (0.30, 0.42), (0.24, 0.42), (0.24, 0.0)]
+            .iter()
+            .map(|&(r, da)| Vec2::from_angle(c + da) * r)
+            .collect();
+        m.slab(&ring, vec3(-0.03, 0.0, 0.0), Vec3::Y, Vec3::Z, 0.035, DRONE_DARK, HOSTILE_RED);
     }
-    // rear engine cone
-    let c = vec3(-0.34, 0.0, 0.0);
-    for k in 0..6 {
-        let a0 = k as f32 * PI / 3.0;
-        let a1 = a0 + PI / 3.0;
-        let p0 = vec3(-0.12, 0.13 * a0.cos(), 0.13 * a0.sin());
-        let p1 = vec3(-0.12, 0.13 * a1.cos(), 0.13 * a1.sin());
-        v.push((p0, p1, c, vec3(-0.1, 0.0, 0.0), hull));
+    for &(x, y, z) in &DRONE_THRUSTERS {
+        m.loft(&[[-0.15, y, z, 0.028, 0.028], [x, y, z, 0.024, 0.024]], &ngon(6, 0.0), None, Some(hot(1.0, 0.55, 0.2)), |_, _| GUNMETAL);
     }
-    v
+    m
 }
 
-/// Gunship mesh in local coordinates (+X towards the player, +Y left, +Z up).
-fn gunship_tris() -> Vec<(Vec3, Vec3, Vec3, Vec3, Color)> {
-    let hull = rgba(0.52, 0.54, 0.60, 1.0);
-    let red = rgba(0.78, 0.22, 0.15, 1.0);
-    let mut v = Vec::new();
-    for sy in [1.0f32, -1.0] {
-        // big wing slabs
-        let w0 = vec3(0.35, 0.25 * sy, 0.0);
-        let w1 = vec3(-0.55, 1.15 * sy, -0.05);
-        let w2 = vec3(-0.75, 0.30 * sy, 0.0);
-        let up = vec3(0.0, 0.0, 0.04);
-        v.push((w0 + up, w1 + up, w2 + up, w0 - Vec3::Z, hull));
-        v.push((w0 - up, w1 - up, w2 - up, w0 + Vec3::Z, red));
-        // wingtip pods
-        let t = vec3(-0.4, 1.12 * sy, -0.05);
-        v.push((t + vec3(0.3, 0.0, 0.0), t + vec3(-0.25, 0.06 * sy, 0.08), t + vec3(-0.25, -0.06 * sy, -0.08), t, red));
+const GS_HULL: Mtl = mtl(0.34, 0.36, 0.38, 0.45);
+const GS_PLATE: Mtl = mtl(0.26, 0.27, 0.29, 0.4);
+const WARN_ORANGE: Mtl = mtl(1.0, 0.48, 0.08, 0.35);
+/// Gunship engine nozzles (model space).
+const GUNSHIP_ENGINES: [(f32, f32, f32); 4] = [(-0.66, 0.10, 0.0), (-0.66, -0.10, 0.0), (-0.58, 0.30, 0.0), (-0.58, -0.30, 0.0)];
+
+/// Heavy gunship (radius ~0.6, ~2.9x the drone): bulky beveled armoured hull,
+/// two side sponsons, three turret barrels whose muzzles are the burst origins
+/// (`GUNSHIP_BARRELS` across, 0.65 forward), four engines, warning stripes.
+fn build_gunship() -> Model {
+    let mut m = Model::default();
+    let oct = bevel_profile(0.6, 0.45);
+    m.loft(
+        &[
+            [0.56, 0.0, -0.02, 0.07, 0.045],
+            [0.48, 0.0, 0.0, 0.16, 0.10],
+            [0.30, 0.0, 0.02, 0.24, 0.16],
+            [0.00, 0.0, 0.03, 0.27, 0.19],
+            [-0.30, 0.0, 0.02, 0.27, 0.18],
+            [-0.50, 0.0, 0.0, 0.22, 0.14],
+            [-0.58, 0.0, 0.0, 0.18, 0.11],
+        ],
+        &oct,
+        Some(hot(1.0, 0.22, 0.08)),
+        Some(GS_PLATE),
+        |r, seg| match (r, seg) {
+            (1, 0..=2) => WARN_ORANGE,
+            (3, 3) | (3, 7) => WARN_ORANGE,
+            (_, 4..=6) => GS_PLATE,
+            (2, _) | (4, _) if seg % 2 == 1 => GS_PLATE,
+            _ => GS_HULL,
+        },
+    );
+    let box4 = bevel_profile(0.7, 0.7);
+    for s in [-1.0f32, 1.0] {
+        let y = 0.30 * s;
+        m.loft(
+            &[[0.30, y, 0.0, 0.05, 0.05], [0.22, y, 0.0, 0.08, 0.08], [-0.40, y, 0.0, 0.08, 0.08], [-0.50, y, 0.0, 0.065, 0.065]],
+            &box4,
+            Some(GS_PLATE),
+            None,
+            |r, seg| if r == 1 && (1..=2).contains(&seg) { WARN_ORANGE } else if seg >= 4 { GS_PLATE } else { GS_HULL },
+        );
+        // armour skirt joining sponson and hull
+        m.slab(
+            &[vec2(0.20, 0.18 * s), vec2(0.20, 0.30 * s), vec2(-0.40, 0.30 * s), vec2(-0.45, 0.18 * s)],
+            vec3(0.0, 0.0, -0.01),
+            Vec3::X,
+            Vec3::Y,
+            0.05,
+            GS_PLATE,
+            WARN_ORANGE,
+        );
     }
-    // dorsal fin
-    let f0 = vec3(-0.1, 0.0, 0.25);
-    let f1 = vec3(-0.85, 0.0, 0.75);
-    let f2 = vec3(-0.8, 0.0, 0.2);
-    let off = vec3(0.0, 0.02, 0.0);
-    v.push((f0 + off, f1 + off, f2 + off, f0 - Vec3::Y, red));
-    v.push((f0 - off, f1 - off, f2 - off, f0 + Vec3::Y, red));
-    v
+    // turret barrels; the bolt origin is 0.65 ahead at GUNSHIP_BARRELS across
+    for &b in &GUNSHIP_BARRELS {
+        let y = b as f32;
+        let x0 = if y == 0.0 { 0.45 } else { 0.24 };
+        let hex = ngon(6, 0.0);
+        m.loft(&[[x0 - 0.06, y, 0.0, 0.045, 0.045], [x0 + 0.04, y, 0.0, 0.045, 0.045]], &hex, Some(GUNMETAL), Some(GUNMETAL), |_, _| GS_PLATE);
+        m.loft(&[[0.60, y, 0.0, 0.022, 0.022], [x0 + 0.04, y, 0.0, 0.022, 0.022]], &hex, None, None, |_, _| GUNMETAL);
+        m.loft(&[[0.65, y, 0.0, 0.03, 0.03], [0.60, y, 0.0, 0.03, 0.03]], &hex, Some(mtl(0.03, 0.03, 0.03, 0.0)), Some(TITANIUM), |_, _| TITANIUM);
+    }
+    // dorsal fin and engine bells
+    m.slab(&[vec2(-0.10, 0.0), vec2(-0.42, 0.17), vec2(-0.54, 0.17), vec2(-0.52, 0.0)], vec3(0.0, 0.0, 0.18), Vec3::X, Vec3::Z, 0.025, GS_HULL, WARN_ORANGE);
+    for &(x, y, z) in &GUNSHIP_ENGINES {
+        let r0 = if y.abs() > 0.2 { 0.045 } else { 0.06 };
+        m.loft(&[[x + 0.10, y, z, r0 * 0.8, r0 * 0.8], [x, y, z, r0, r0]], &ngon(8, PI / 8.0), None, Some(hot(1.0, 0.5, 0.15)), |_, _| TITANIUM);
+    }
+    m
+}
+
+/// Irregular hull fragments for explosion debris (unit size).
+fn build_chunks() -> Vec<Model> {
+    let mut rng = Rng(0xD3B5_1A77_0042_9E11);
+    let mats = [DRONE_PLATE, DRONE_DARK, HOSTILE_RED, GS_HULL, WARN_ORANGE, GUNMETAL];
+    (0..6)
+        .map(|k| {
+            let mut m = Model::default();
+            let pts: Vec<Vec3> = (0..5).map(|_| rng.unit() * vec3(1.0, rng.range(0.3, 0.8), rng.range(0.15, 0.5))).collect();
+            let c = pts.iter().copied().sum::<Vec3>() / 5.0;
+            for i in 0..5 {
+                for j in i + 1..5 {
+                    for l in j + 1..5 {
+                        m.tri(pts[i], pts[j], pts[l], c, mats[k]);
+                    }
+                }
+            }
+            m
+        })
+        .collect()
+}
+
+/// Append a model at `pos` with rotation `m` (columns = model axes in world).
+/// `flash` mixes towards white (hit), `ember` towards hot orange (debris).
+fn draw_model(batch: &mut Batch, model: &Model, pos: Vec3, m: Mat3, scale: f32, flash: f32, ember: f32) {
+    let n = model.v.len();
+    let mut start = 0;
+    while start < n {
+        let count = (n - start).min(7998);
+        batch.ensure(count);
+        let base = batch.base();
+        for (j, v) in model.v[start..start + count].iter().enumerate() {
+            let mut col = v.m.col;
+            let mut emit = v.m.emit;
+            if ember > 0.0 {
+                col = mix(col, rgba(1.0, 0.42, 0.10, 1.0), ember);
+                emit = emit.max(ember * 0.85);
+            }
+            if flash > 0.0 {
+                col = mix(col, WHITE, flash);
+                emit = emit.max(flash * 0.8);
+            }
+            batch.vert(pos + m * (v.p * scale), vec2(v.m.gloss, 1.0), col, (m * v.n).extend(emit));
+            batch.i.push(base + j as u16);
+        }
+        start += count;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -744,6 +1234,12 @@ const STICK_RATE: f32 = 2.2; // rad/s at full stick deflection
 const ROLL_RATE: f64 = 1.8; // rad/s for Q/E
 const DEMO_ARC_FROM: u64 = 70;
 const DEMO_TORPEDO_AT: u64 = 120;
+/// Free-look sensitivity (radians per half-screen-width of mouse travel).
+const FREE_LOOK_SENS: f32 = 2.4;
+/// Side / height offset of the demo's chase camera (radians) so the ship's
+/// silhouette and its beams are visible in screenshots.
+const DEMO_CHASE_YAW: f64 = 0.35;
+const DEMO_CHASE_PITCH: f64 = 0.12;
 
 struct App {
     screen: Screen,
@@ -778,6 +1274,17 @@ struct App {
     muzzle: f32,
     death_cam: Option<(Vec3, Vec3, Vec3)>,
     death_t: f32,
+    // camera rig (cockpit / chase) and ship effects
+    rig: CameraRig,
+    pose: Option<Pose>,
+    free_held: bool,
+    /// Smoothed distance of the crosshair's convergence point ahead of the nose.
+    conv: f32,
+    shield_fx: f32,
+    smoke: Vec<Particle>,
+    debris: Vec<Debris>,
+    last_blast_vel: Vec3,
+    closeup: bool,
 }
 
 impl App {
@@ -813,6 +1320,21 @@ impl App {
             muzzle: 0.0,
             death_cam: None,
             death_t: 0.0,
+            rig: {
+                let mut r = CameraRig::new(args.view);
+                if let Some(z) = args.zoom {
+                    r.zoom = z;
+                }
+                r
+            },
+            pose: None,
+            free_held: false,
+            conv: CONVERGE as f32,
+            shield_fx: 0.0,
+            smoke: Vec::new(),
+            debris: Vec::new(),
+            last_blast_vel: Vec3::ZERO,
+            closeup: args.closeup,
         }
     }
 
@@ -820,6 +1342,9 @@ impl App {
         self.game = Game::new(wave);
         self.paused = false;
         self.particles.clear();
+        self.smoke.clear();
+        self.debris.clear();
+        self.shield_fx = 0.0;
         self.blasts.clear();
         self.popups.clear();
         self.toasts.clear();
@@ -869,6 +1394,34 @@ impl App {
         }
         self.update_grab(dt);
         self.update_effects(dt);
+        if self.screen == Screen::Playing {
+            if self.demo && self.rig.mode == ViewMode::Chase {
+                // fixed side offset (held free look) so the ship's silhouette shows
+                self.rig.free_yaw = DEMO_CHASE_YAW;
+                self.rig.free_pitch = DEMO_CHASE_PITCH;
+                self.free_held = true;
+            }
+            let pl = &self.game.player;
+            self.pose = Some(self.rig.update(dt as f64, pl.body.pos, &pl.att, self.free_held));
+            // crosshair convergence: what the laser hits, else a locked target
+            // near the nose, else the default distance
+            let pp = pl.body.pos;
+            let mut want = CONVERGE;
+            if self.game.laser.firing && (self.game.laser.hit_enemy.is_some() || self.game.laser.hit_body.is_some()) {
+                want = (self.game.laser.end - pp).norm();
+            } else if let Some(d) = self
+                .game
+                .enemies
+                .iter()
+                .filter(|e| pl.att.fwd.dot((e.body.pos - pp).normalized()) > 0.985)
+                .map(|e| (e.body.pos - pp).norm())
+                .min_by(|a, b| a.total_cmp(b))
+            {
+                want = d;
+            }
+            let want = want.clamp(1.0, 25.0) as f32;
+            self.conv += (want - self.conv) * (1.0 - (-8.0 * dt).exp());
+        }
     }
 
     fn update_grab(&mut self, dt: f32) {
@@ -905,6 +1458,23 @@ impl App {
         if is_key_pressed(KeyCode::Tab) {
             self.released = !self.released;
         }
+        if is_key_pressed(KeyCode::V) {
+            self.rig.toggle();
+            let msg = if self.rig.mode == ViewMode::Chase { "视角：第三人称" } else { "视角：驾驶舱" };
+            self.toast(msg.into(), HUD);
+        }
+        if is_key_pressed(KeyCode::H) {
+            self.game.attitude_hold = !self.game.attitude_hold;
+            let msg = if self.game.attitude_hold { "轨道姿态保持：开" } else { "轨道姿态保持：关（惯性姿态）" };
+            self.toast(msg.into(), HUD);
+        }
+        let wheel = mouse_wheel().1;
+        if wheel != 0.0 && !self.demo {
+            self.rig.zoom_by(0.88f64.powf(wheel.clamp(-5.0, 5.0) as f64));
+        }
+        self.free_held = !self.demo
+            && self.rig.mode == ViewMode::Chase
+            && (is_key_down(KeyCode::LeftAlt) || is_key_down(KeyCode::RightAlt) || is_mouse_button_down(MouseButton::Middle));
         if is_key_pressed(KeyCode::M) {
             self.mouse_mode = if self.mouse_mode == MouseMode::Locked { MouseMode::Stick } else { MouseMode::Locked };
             self.released = false;
@@ -999,6 +1569,14 @@ impl App {
                     self.grab_motion_seen = true;
                 }
                 // delta = last - current in [-1, 1] units: moving right gives d.x < 0.
+                if self.free_held {
+                    // orbit the camera (mouse right = view turns right) without steering
+                    let k = FREE_LOOK_SENS / MOUSE_SENS;
+                    let yaw = -d.x * MOUSE_SENS * k;
+                    let pitch = d.y * MOUSE_SENS * (sh / sw) * k;
+                    self.rig.free_look(-yaw as f64, -pitch as f64);
+                    return;
+                }
                 let yaw = -d.x * MOUSE_SENS;
                 let pitch = d.y * MOUSE_SENS * (sh / sw);
                 if yaw != 0.0 || pitch != 0.0 {
@@ -1016,6 +1594,10 @@ impl App {
                 o = o / len * ((len - 0.06) / 0.94).min(1.0);
                 let yaw = o.x * STICK_RATE * dt;
                 let pitch = -o.y * STICK_RATE * dt;
+                if self.free_held {
+                    self.rig.free_look(-yaw as f64 * 1.5, -pitch as f64 * 1.5);
+                    return;
+                }
                 self.game.player.att.rotate(pitch as f64, yaw as f64, 0.0);
             }
         }
@@ -1029,6 +1611,7 @@ impl App {
                 Event::Explosion { pos, vel, big } => {
                     let p = g(pos);
                     let v = g(vel) * TIME_SCALE as f32;
+                    self.last_blast_vel = v;
                     let size = if big { 1.6 } else { 0.8 };
                     self.blasts.push(Blast { pos: p, vel: v, age: 0.0, size });
                     let n = if big { 220 } else { 110 };
@@ -1066,10 +1649,47 @@ impl App {
                     self.hit_marker = 1.0;
                 }
                 Event::PlayerHit { damage } => {
-                    self.damage_flash = (self.damage_flash + damage as f32 / 20.0).min(1.0);
+                    let pl = &self.game.player;
+                    if pl.shield > 0.0 {
+                        // absorbed by the shield: shimmer, softer jolt
+                        self.shield_fx = 1.0;
+                        self.damage_flash = (self.damage_flash + damage as f32 / 60.0).min(1.0);
+                    } else {
+                        self.damage_flash = (self.damage_flash + damage as f32 / 20.0).min(1.0);
+                        let p = g(pl.body.pos);
+                        let base = g(pl.body.vel) * TIME_SCALE as f32;
+                        for _ in 0..14 {
+                            let dir = self.rng.unit();
+                            self.particles.push(Particle {
+                                pos: p + dir * 0.12,
+                                vel: base + dir * self.rng.range(0.4, 1.4),
+                                age: 0.0,
+                                life: self.rng.range(0.2, 0.5),
+                                size: self.rng.range(0.012, 0.03),
+                                col: rgba(1.0, 0.75, 0.4, 1.0),
+                            });
+                        }
+                    }
                     self.shake = (self.shake + damage as f32 / 25.0).min(1.0);
                 }
                 Event::Kill { pos, kind, score } => {
+                    // tumbling hull fragments
+                    let (n, r) = if kind == EnemyKind::Gunship { (24, 0.6f32) } else { (11, 0.3) };
+                    let p = g(pos);
+                    for _ in 0..n {
+                        let dir = self.rng.unit();
+                        self.debris.push(Debris {
+                            pos: p + dir * r * 0.4,
+                            vel: self.last_blast_vel + dir * self.rng.range(0.3, 1.5) * (0.7 + r),
+                            axis: self.rng.unit(),
+                            angle: self.rng.range(0.0, 6.28),
+                            spin: self.rng.range(2.0, 9.0),
+                            size: r * self.rng.range(0.10, 0.28),
+                            age: 0.0,
+                            life: self.rng.range(2.2, 4.0),
+                            model: (self.rng.next() * 6.0) as usize % 6,
+                        });
+                    }
                     let name = if kind == EnemyKind::Drone { "无人机" } else { "重型炮艇" };
                     self.popups.push(Popup { pos: g(pos), age: 0.0, text: format!("+{score}"), col: AMBER });
                     self.toast(format!("击毁{name}  +{score}"), AMBER);
@@ -1118,7 +1738,130 @@ impl App {
         }
     }
 
+    /// Number of particles to emit this frame for `rate` per second.
+    fn emit_count(&mut self, rate: f32, dt: f32) -> usize {
+        (rate * dt + self.rng.next()).floor() as usize
+    }
+
+    /// Engine plume, RCS puffs and damage smoke of the player's ship, smoke and
+    /// fire from damaged enemies.
+    fn ship_effects(&mut self, dt: f32) {
+        if !self.game.alive() {
+            return;
+        }
+        // the ship's own plume / RCS / smoke only matter when it is seen from outside
+        let outside = self.rig.eased() > 0.2;
+        let pl = self.game.player.clone();
+        let base = g(pl.body.vel) * TIME_SCALE as f32;
+        let fwd = g(pl.att.fwd);
+        let lt = pl.att.to_local(pl.thrust);
+        let main = (lt.x / MAIN_THRUST).clamp(0.0, 1.0) as f32;
+        let pt = |o: (f64, f64, f64)| g(pl.body.pos + pl.att.fwd * o.0 + pl.att.right() * o.1 + pl.att.up * o.2);
+        // engine plume particles
+        let n = if outside { self.emit_count(10.0 + 70.0 * main, dt) } else { 0 };
+        for _ in 0..n {
+            for &nz in &NOZZLES {
+                let j = self.rng.unit() * 0.08;
+                self.particles.push(Particle {
+                    pos: pt(nz) - fwd * self.rng.range(0.0, 0.05),
+                    vel: base - fwd * self.rng.range(0.8, 1.6) * (0.4 + main) + j,
+                    age: 0.0,
+                    life: self.rng.range(0.12, 0.28),
+                    size: self.rng.range(0.012, 0.022) * (1.0 + main),
+                    col: if main > 0.97 { rgba(0.75, 0.9, 1.0, 1.0) } else { rgba(0.4, 0.75, 1.0, 1.0) },
+                });
+            }
+        }
+        // RCS puffs on the firing side (opposite to the commanded acceleration)
+        let rcs = [
+            (lt.y / RCS_THRUST, vec3(0.0, -1.0, 0.0), [(0.16, -0.06, 0.0), (-0.20, -0.09, 0.0)]),
+            (-lt.y / RCS_THRUST, vec3(0.0, 1.0, 0.0), [(0.16, 0.06, 0.0), (-0.20, 0.09, 0.0)]),
+            (lt.z / RCS_THRUST, vec3(0.0, 0.0, -1.0), [(0.16, 0.0, -0.05), (-0.20, 0.0, -0.06)]),
+            (-lt.z / RCS_THRUST, vec3(0.0, 0.0, 1.0), [(0.16, 0.0, 0.05), (-0.20, 0.0, 0.06)]),
+            (-lt.x / RCS_THRUST, vec3(1.0, 0.0, 0.0), [(0.30, 0.03, 0.0), (0.30, -0.03, 0.0)]),
+        ];
+        for (amount, dir_l, spots) in rcs {
+            if amount > 0.1 && outside {
+                let dir = g(pl.att.to_world(V3::new(dir_l.x as f64, dir_l.y as f64, dir_l.z as f64)));
+                let n = self.emit_count(90.0 * amount.min(1.0) as f32, dt);
+                for _ in 0..n {
+                    for &sp in &spots {
+                        self.particles.push(Particle {
+                            pos: pt(sp),
+                            vel: base + dir * self.rng.range(0.6, 1.2) + self.rng.unit() * 0.12,
+                            age: 0.0,
+                            life: self.rng.range(0.12, 0.25),
+                            size: self.rng.range(0.012, 0.02),
+                            col: rgba(0.85, 0.9, 1.0, 1.0),
+                        });
+                    }
+                }
+            }
+        }
+        // damage smoke (and sparks when critical)
+        if pl.hull < 40.0 && outside {
+            let n = self.emit_count(30.0, dt);
+            for _ in 0..n {
+                let o = (self.rng.range(-0.25, 0.05) as f64, self.rng.range(-0.08, 0.08) as f64, self.rng.range(-0.02, 0.04) as f64);
+                self.smoke.push(Particle {
+                    pos: pt(o),
+                    vel: base * 0.92 - fwd * 0.15 + self.rng.unit() * 0.08,
+                    age: 0.0,
+                    life: self.rng.range(0.8, 1.6),
+                    size: self.rng.range(0.04, 0.07),
+                    col: rgba(0.16, 0.16, 0.17, 0.75),
+                });
+            }
+            if pl.hull < 20.0 {
+                let n = self.emit_count(25.0, dt);
+                for _ in 0..n {
+                    self.particles.push(Particle {
+                        pos: pt((-0.1, 0.0, 0.03)) + self.rng.unit() * 0.05,
+                        vel: base + self.rng.unit() * 0.5,
+                        age: 0.0,
+                        life: 0.25,
+                        size: 0.018,
+                        col: rgba(1.0, 0.6, 0.25, 1.0),
+                    });
+                }
+            }
+        }
+        // damaged enemies smoke and burn below half health
+        let damaged: Vec<(Vec3, Vec3, f32, f32)> = self
+            .game
+            .enemies
+            .iter()
+            .filter(|e| e.hp < 0.5 * e.kind.max_hp())
+            .map(|e| (g(e.body.pos), g(e.body.vel) * TIME_SCALE as f32, e.kind.radius() as f32, (1.0 - e.hp / e.kind.max_hp()) as f32))
+            .collect();
+        for (p, v, r, hurt) in damaged {
+            let n = self.emit_count(25.0 * hurt * (1.0 + r * 2.0), dt);
+            for _ in 0..n {
+                let o = self.rng.unit() * r * 0.4;
+                self.smoke.push(Particle {
+                    pos: p + o,
+                    vel: v * 0.9 + o * 0.6 + self.rng.unit() * 0.06,
+                    age: 0.0,
+                    life: self.rng.range(0.8, 1.5),
+                    size: r * self.rng.range(0.22, 0.35),
+                    col: rgba(0.15, 0.14, 0.14, 0.7),
+                });
+                self.particles.push(Particle {
+                    pos: p + o * 0.8,
+                    vel: v + o * 1.2,
+                    age: 0.0,
+                    life: self.rng.range(0.15, 0.35),
+                    size: r * self.rng.range(0.12, 0.22),
+                    col: rgba(1.0, 0.55, 0.15, 1.0),
+                });
+            }
+        }
+    }
+
     fn update_effects(&mut self, dt: f32) {
+        if self.screen == Screen::Playing && !self.paused {
+            self.ship_effects(dt);
+        }
         // torpedo exhaust trails
         if self.screen == Screen::Playing && !self.paused {
             for t in &self.game.torpedoes {
@@ -1143,6 +1886,26 @@ impl App {
             p.age += k;
         }
         self.particles.retain(|p| p.age < p.life);
+        for p in &mut self.smoke {
+            p.pos += p.vel * k;
+            p.age += k;
+        }
+        self.smoke.retain(|p| p.age < p.life);
+        if self.smoke.len() > 1500 {
+            let n = self.smoke.len() - 1500;
+            self.smoke.drain(0..n);
+        }
+        // debris falls in the real gravity field (sim accel x TIME_SCALE^2 per real s^2)
+        let ts2 = (TIME_SCALE * TIME_SCALE) as f32;
+        for d in &mut self.debris {
+            let a = g(self.game.world.gravity_at(V3::new(d.pos.x as f64, d.pos.y as f64, d.pos.z as f64)));
+            d.vel += a * ts2 * k;
+            d.pos += d.vel * k;
+            d.angle += d.spin * k;
+            d.age += k;
+        }
+        self.debris.retain(|d| d.age < d.life);
+        self.shield_fx = (self.shield_fx - dt * 2.2).max(0.0);
         if self.particles.len() > 4000 {
             let n = self.particles.len() - 4000;
             self.particles.drain(0..n);
@@ -1179,15 +1942,45 @@ impl App {
             return view_basis(pos, p - pos, u, FOVY);
         }
         let pl = &self.game.player;
-        let mut f = g(pl.att.fwd);
-        let mut u = g(pl.att.up);
+        if self.closeup {
+            let pp = pl.body.pos;
+            let pick = self
+                .game
+                .enemies
+                .iter()
+                .max_by(|a, b| {
+                    let key = |e: &combat::Enemy| (e.kind == EnemyKind::Gunship, -(e.body.pos - pp).norm());
+                    let (ka, kb) = (key(a), key(b));
+                    ka.0.cmp(&kb.0).then(ka.1.total_cmp(&kb.1))
+                });
+            if let Some(e) = pick {
+                let (p, m) = enemy_pose(e, g(pp), self.time);
+                let r = e.kind.radius() as f32;
+                let (sa, ca) = 0.6f32.sin_cos();
+                let dir = (m.x_axis * ca + m.y_axis * sa + m.z_axis * 0.35).normalize();
+                let pos = p + dir * r * 4.2;
+                return view_basis(pos, p - pos, m.z_axis, FOVY);
+            }
+        }
+        let pose = self.pose.unwrap_or(Pose { pos: pl.body.pos, fwd: pl.att.fwd, up: pl.att.up });
+        let mut f = g(pose.fwd);
+        let mut u = g(pose.up);
         if self.shake > 0.0 {
             let s = self.shake * self.shake * 0.02;
             let j = self.rng.unit() * s;
             f = (f + j).normalize();
             u = (u + self.rng.unit() * s).normalize();
         }
-        view_basis(g(pl.body.pos), f, u, FOVY)
+        // a far zoomed-out chase camera must not end up inside a planet or moon
+        let mut pos = pose.pos;
+        for b in &self.game.world.bodies {
+            let d = pos - b.pos;
+            let min = b.radius * 1.04 + 0.05;
+            if d.norm() < min {
+                pos = b.pos + d.normalized() * min;
+            }
+        }
+        view_basis(g(pos), f, u, FOVY)
     }
 }
 
@@ -1200,9 +1993,20 @@ struct Gfx {
     sphere_lo: SphereTpl,
     sphere_hi: SphereTpl,
     stars: Vec<Star>,
-    drone: Vec<(Vec3, Vec3, Vec3, Vec3, Color)>,
-    gunship: Vec<(Vec3, Vec3, Vec3, Vec3, Color)>,
+    fighter: Model,
+    drone: Model,
+    gunship: Model,
+    chunks: Vec<Model>,
     batch: Batch,
+}
+
+/// World position of a point given in the player's ship frame (forward, right, up).
+fn ship_point(pl: &combat::Player, o: (f64, f64, f64)) -> Vec3 {
+    g(pl.body.pos + pl.att.fwd * o.0 + pl.att.right() * o.1 + pl.att.up * o.2)
+}
+
+fn ship_frame(pl: &combat::Player) -> Mat3 {
+    Mat3::from_cols(g(pl.att.fwd), g(pl.att.right()), g(pl.att.up))
 }
 
 /// Background: stars, the distant sun, the bodies (lit) and faint moon orbits.
@@ -1287,6 +2091,71 @@ fn enemy_frame(pos: Vec3, look: Vec3, spin: f32) -> Mat3 {
     Mat3::from_cols(f, l * c + u * s, u * c - l * s)
 }
 
+/// The player's ship is drawn once the camera has moved out of the cockpit.
+fn ship_visible(app: &App, cam: &CamView) -> bool {
+    app.death_cam.is_none() && app.game.alive() && (cam.pos - g(app.game.player.body.pos)).length() > 0.32
+}
+
+/// Render position and orientation of an enemy (+X towards the player). Drones
+/// spin slowly about that axis and bob a little; the gunship stays level.
+fn enemy_pose(e: &combat::Enemy, player: Vec3, t: f32) -> (Vec3, Mat3) {
+    let p = g(e.body.pos);
+    match e.kind {
+        EnemyKind::Drone => {
+            let m = enemy_frame(p, player, t * 0.9 + e.id as f32);
+            (p + m.z_axis * (0.025 * (t * 2.1 + e.id as f32).sin()), m)
+        }
+        EnemyKind::Gunship => (p, enemy_frame(p, player, 0.0)),
+    }
+}
+
+/// Laser beam origins: the cockpit's gun ports, or the gun pod muzzles of the
+/// ship model in third person.
+fn gun_ports(app: &App, cam: &CamView) -> [Vec3; 2] {
+    if app.rig.eased() < 0.5 {
+        PORTS_NDC.map(|(x, y)| unproject_ndc(cam, x, y, 0.4))
+    } else {
+        GUN_PORTS.map(|o| ship_point(&app.game.player, o))
+    }
+}
+
+/// Engine glow and plume (scaled by the main engine's thrust, afterburner at
+/// full thrust) and the navigation lights of the player's ship.
+fn draw_ship_lights(gfx: &mut Gfx, app: &App, cam: &CamView) {
+    let pl = &app.game.player;
+    let t = app.time;
+    let fwd = g(pl.att.fwd);
+    let lt = pl.att.to_local(pl.thrust);
+    let main = (lt.x / MAIN_THRUST).clamp(0.0, 1.0) as f32;
+    let burner = main > 0.97;
+    let fl = 0.9 + 0.1 * (t * 47.0).sin();
+    for &nz in &NOZZLES {
+        let p = ship_point(pl, nz);
+        let core = if burner { rgba(1.0, 1.0, 1.0, 1.0) } else { rgba(0.75, 0.95, 1.0, 0.9) };
+        billboard(&mut gfx.batch, cam, p, (0.02 + 0.016 * main) * fl, core);
+        billboard(&mut gfx.batch, cam, p, (0.045 + 0.06 * main + if burner { 0.04 } else { 0.0 }) * fl, rgba(0.3, 0.7, 1.0, 0.55 + 0.3 * main));
+        let len = 0.06 + 0.42 * main + if burner { 0.25 } else { 0.0 };
+        let tail = p - fwd * len * fl;
+        beam(&mut gfx.batch, cam, p, tail, 0.022 + 0.01 * main, rgba(0.45, 0.8, 1.0, 0.5 + 0.4 * main), rgba(0.1, 0.3, 1.0, 0.0));
+        beam(&mut gfx.batch, cam, p, p - fwd * len * 0.55, 0.008 + 0.004 * main, rgba(0.95, 1.0, 1.0, 0.9), rgba(0.5, 0.85, 1.0, 0.0));
+        if burner {
+            // shock diamonds
+            for k in 1..4 {
+                let q = p - fwd * (0.07 * k as f32) * fl;
+                billboard(&mut gfx.batch, cam, q, 0.022 - 0.004 * k as f32, rgba(0.9, 0.97, 1.0, 0.8));
+            }
+        }
+    }
+    billboard(&mut gfx.batch, cam, ship_point(pl, NAV_LEFT), 0.03, rgba(1.0, 0.15, 0.1, 1.0));
+    billboard(&mut gfx.batch, cam, ship_point(pl, NAV_RIGHT), 0.03, rgba(0.15, 1.0, 0.3, 1.0));
+    let strobe = (t * 1.1).fract();
+    if strobe < 0.07 {
+        billboard(&mut gfx.batch, cam, ship_point(pl, NAV_TAIL), 0.10, rgba(1.0, 1.0, 1.0, 1.0));
+    } else {
+        billboard(&mut gfx.batch, cam, ship_point(pl, NAV_TAIL), 0.012, rgba(1.0, 1.0, 1.0, 0.6));
+    }
+}
+
 fn draw_play(gfx: &mut Gfx, app: &App, cam: &CamView) {
     let game = &app.game;
     let t = app.time;
@@ -1294,44 +2163,24 @@ fn draw_play(gfx: &mut Gfx, app: &App, cam: &CamView) {
     let player = g(game.player.body.pos);
     draw_backdrop(gfx, cam, world, t);
 
-    // --- opaque: enemies, torpedo bodies, pick-ups
+    // --- opaque: player ship (third person), enemies, debris, torpedo bodies, pick-ups
     gl_use_material(&gfx.mats.lit);
+    let ship_visible = ship_visible(app, cam);
+    if ship_visible {
+        draw_model(&mut gfx.batch, &gfx.fighter, player, ship_frame(&game.player), 1.0, 0.0, 0.0);
+    }
     for e in &game.enemies {
-        let p = g(e.body.pos);
-        let flash = if e.since_hit < 0.08 { 0.6 } else { 0.12 };
-        match e.kind {
-            EnemyKind::Drone => {
-                let m = enemy_frame(p, player, t * 1.3 + e.id as f32);
-                draw_sphere_lit(&mut gfx.batch, &gfx.sphere_lo, p, 0.16, flash, |n| {
-                    if n.x > 0.75 {
-                        rgba(1.0, 0.25, 0.1, 1.0)
-                    } else if (n.z * 10.0).sin() > 0.6 {
-                        rgba(0.40, 0.42, 0.46, 1.0)
-                    } else {
-                        rgba(0.70, 0.72, 0.78, 1.0)
-                    }
-                });
-                for &(a, b, c, ins, col) in &gfx.drone {
-                    gfx.batch.tri_lit(p + m * a, p + m * b, p + m * c, p + m * ins, col, flash);
-                }
-            }
-            EnemyKind::Gunship => {
-                let m = enemy_frame(p, player, 0.0);
-                let axes = [m.x_axis * 0.62, m.y_axis * 0.3, m.z_axis * 0.24];
-                draw_ellipsoid(&mut gfx.batch, &gfx.sphere, p - m.x_axis * 0.1, axes, flash, |n| {
-                    if n.x > 0.85 {
-                        rgba(1.0, 0.3, 0.12, 1.0)
-                    } else if n.z.abs() < 0.12 {
-                        rgba(0.65, 0.18, 0.12, 1.0)
-                    } else {
-                        rgba(0.62, 0.64, 0.70, 1.0)
-                    }
-                });
-                for &(a, b, c, ins, col) in &gfx.gunship {
-                    gfx.batch.tri_lit(p + m * a, p + m * b, p + m * c, p + m * ins, col, flash);
-                }
-            }
-        }
+        let flash = if e.since_hit < 0.08 { 0.7 } else { 0.0 };
+        let (p, m) = enemy_pose(e, player, t);
+        let model = if e.kind == EnemyKind::Drone { &gfx.drone } else { &gfx.gunship };
+        draw_model(&mut gfx.batch, model, p, m, 1.0, flash, 0.0);
+    }
+    for d in &app.debris {
+        let k = d.age / d.life;
+        let m = Mat3::from_axis_angle(d.axis, d.angle);
+        let scale = d.size * (1.0 - k * k * k);
+        let ember = (1.0 - k * 2.5).max(0.0).powi(2);
+        draw_model(&mut gfx.batch, &gfx.chunks[d.model], d.pos, m, scale, 0.0, ember);
     }
     for tp in &game.torpedoes {
         let p = g(tp.body.pos);
@@ -1354,11 +2203,39 @@ fn draw_play(gfx: &mut Gfx, app: &App, cam: &CamView) {
     }
     gfx.batch.flush();
 
+    // --- smoke (alpha blended, after the opaque pass)
+    if !app.smoke.is_empty() {
+        gl_use_material(&gfx.mats.smoke);
+        for pa in &app.smoke {
+            if (pa.pos - cam.pos).length() < 0.25 {
+                continue;
+            }
+            let k = pa.age / pa.life;
+            let a = pa.col.a * (1.0 - k) * (k * 8.0).min(1.0);
+            billboard(&mut gfx.batch, cam, pa.pos, pa.size * (1.0 + 2.5 * k), with_a(pa.col, a));
+        }
+        gfx.batch.flush();
+    }
+
+    // --- shield shimmer around the ship (third person)
+    if ship_visible && app.shield_fx > 0.0 {
+        gfx.mats.shield.set_uniform("CamPos", cam.pos);
+        gl_use_material(&gfx.mats.shield);
+        let pl = &game.player;
+        let axes = [g(pl.att.fwd) * 0.40, g(pl.att.right()) * 0.36, g(pl.att.up) * 0.17];
+        let a = app.shield_fx;
+        draw_ellipsoid(&mut gfx.batch, &gfx.sphere, player, axes, 0.0, |n| {
+            let h = ((n.x * 12.9 + n.y * 78.2 + n.z * 37.7).sin() * 43758.5 + t * 9.0).sin() * 0.5 + 0.5;
+            rgba(0.35, 0.75, 1.0, a * (0.35 + 0.65 * h))
+        });
+        gfx.batch.flush();
+    }
+
     // --- lines: orbits, laser, torpedo arc, bolt streaks
     gl_use_material(&gfx.mats.line);
     moon_orbit_lines(gfx, cam, 0.10);
     if let Some(f) = &app.forecast {
-        draw_arc(gfx, cam, f, t);
+        draw_arc(gfx, cam, f, g(game.player.body.pos), t);
     }
     for b in &game.bolts {
         let p = g(b.body.pos);
@@ -1371,11 +2248,11 @@ fn draw_play(gfx: &mut Gfx, app: &App, cam: &CamView) {
     gfx.batch.flush();
 
     // laser beams from the gun ports (world-width beams)
+    let ports = gun_ports(app, cam);
     if game.laser.firing && game.alive() {
         let end = g(game.laser.end);
         let flick = 0.85 + 0.15 * (t * 70.0).sin();
-        for &(x, y) in &PORTS_NDC {
-            let port = unproject_ndc(cam, x, y, 0.4);
+        for &port in &ports {
             let far = 1.0 / (1.0 + (end - port).length() * 0.05);
             beam(&mut gfx.batch, cam, port, end, 0.028, with_a(LASER, 0.55 * flick), with_a(LASER, 0.45 * far));
             beam(&mut gfx.batch, cam, port, end, 0.008, rgba(0.9, 1.0, 1.0, 1.0), rgba(0.85, 1.0, 1.0, 0.8));
@@ -1386,33 +2263,51 @@ fn draw_play(gfx: &mut Gfx, app: &App, cam: &CamView) {
     // --- glows
     gl_use_material(&gfx.mats.glow);
     draw_body_glows(gfx, cam, world);
+    if ship_visible {
+        draw_ship_lights(gfx, app, cam);
+    }
     for e in &game.enemies {
-        let p = g(e.body.pos);
-        let to_p = (player - p).normalize_or_zero();
+        let (p, m) = enemy_pose(e, player, t);
         let pulse = 0.8 + 0.2 * (t * 6.0 + e.id as f32).sin();
+        let thrust = (e.thrust.norm() as f32 / e.kind.accel() as f32).min(1.5);
         match e.kind {
             EnemyKind::Drone => {
-                billboard(&mut gfx.batch, cam, p + to_p * 0.17, 0.12 * pulse, rgba(1.0, 0.3, 0.1, 0.9));
-                let m = enemy_frame(p, player, t * 1.3 + e.id as f32);
+                billboard(&mut gfx.batch, cam, p + m * vec3(0.19, 0.0, 0.0), 0.10 * pulse, rgba(1.0, 0.25, 0.08, 0.95));
+                billboard(&mut gfx.batch, cam, p + m * vec3(0.19, 0.0, 0.0), 0.035, rgba(1.0, 0.85, 0.7, 1.0));
                 let blink = ((t * 2.0 + e.id as f32 * 0.37).fract() < 0.25) as i32 as f32;
                 for k in 0..4 {
                     let a = PI / 4.0 + k as f32 * PI / 2.0;
-                    let tip = p + m * (vec3(-0.22, 0.0, 0.0) + vec3(0.0, a.cos(), a.sin()) * 0.42);
-                    let c = if k % 2 == 0 { rgba(1.0, 0.25, 0.2, 1.0) } else { rgba(0.9, 0.95, 1.0, 1.0) };
-                    billboard(&mut gfx.batch, cam, tip, 0.035 + 0.04 * blink, with_a(c, 0.5 + 0.5 * blink));
+                    let tip = p + m * (vec3(-0.07, 0.0, 0.0) + vec3(0.0, a.cos(), a.sin()) * 0.40);
+                    billboard(&mut gfx.batch, cam, tip, 0.025 + 0.035 * blink, rgba(1.0, 0.25, 0.2, 0.4 + 0.6 * blink));
                 }
-                billboard(&mut gfx.batch, cam, p - to_p * 0.33, 0.1 + 0.1 * (e.thrust.norm() as f32 / 5.0), rgba(1.0, 0.55, 0.2, 0.7));
+                for &(x, y, z) in &DRONE_THRUSTERS {
+                    let q = p + m * vec3(x - 0.01, y, z);
+                    billboard(&mut gfx.batch, cam, q, 0.04 + 0.05 * thrust, rgba(1.0, 0.55, 0.2, 0.75));
+                }
             }
             EnemyKind::Gunship => {
-                billboard(&mut gfx.batch, cam, p + to_p * 0.55, 0.22 * pulse, rgba(1.0, 0.3, 0.1, 0.9));
-                let m = enemy_frame(p, player, 0.0);
+                billboard(&mut gfx.batch, cam, p + m * vec3(0.57, 0.0, -0.02), 0.16 * pulse, rgba(1.0, 0.3, 0.1, 0.9));
+                for &(x, y, z) in &GUNSHIP_ENGINES {
+                    let q = p + m * vec3(x - 0.01, y, z);
+                    billboard(&mut gfx.batch, cam, q, 0.10 + 0.08 * thrust, rgba(1.0, 0.5, 0.18, 0.8));
+                    billboard(&mut gfx.batch, cam, q, 0.04, rgba(1.0, 0.9, 0.7, 1.0));
+                }
+                // warning beacons on the sponsons
+                let blink = ((t * 1.5 + e.id as f32 * 0.21).fract() < 0.2) as i32 as f32;
                 for sy in [1.0f32, -1.0] {
-                    billboard(&mut gfx.batch, cam, p + m * vec3(-0.75, 0.3 * sy, 0.0), 0.2, rgba(1.0, 0.5, 0.2, 0.7));
+                    billboard(&mut gfx.batch, cam, p + m * vec3(-0.45, 0.30 * sy, 0.08), 0.03 + 0.06 * blink, rgba(1.0, 0.6, 0.1, 0.5 + 0.5 * blink));
                 }
             }
         }
         if e.since_hit < 0.1 {
-            billboard(&mut gfx.batch, cam, p, e.kind.radius() as f32 * 1.6, rgba(0.6, 0.9, 1.0, 0.5));
+            billboard(&mut gfx.batch, cam, p, e.kind.radius() as f32 * 1.3, rgba(0.8, 0.95, 1.0, 0.45));
+        }
+    }
+    for d in &app.debris {
+        let k = d.age / d.life;
+        let heat = (1.0 - k * 2.0).max(0.0);
+        if heat > 0.0 {
+            billboard(&mut gfx.batch, cam, d.pos, d.size * 1.6 * heat, rgba(1.0, 0.5, 0.15, 0.7 * heat));
         }
     }
     for b in &game.bolts {
@@ -1424,8 +2319,10 @@ fn draw_play(gfx: &mut Gfx, app: &App, cam: &CamView) {
     for tp in &game.torpedoes {
         let p = g(tp.body.pos);
         let fl = 0.85 + 0.15 * (t * 40.0).sin();
-        billboard(&mut gfx.batch, cam, p, 0.35 * fl, rgba(0.5, 0.8, 1.0, 0.7));
-        billboard(&mut gfx.batch, cam, p, 0.1, rgba(1.0, 1.0, 1.0, 1.0));
+        // keep the glow small right after launch (it starts next to the camera)
+        let near = ((p - cam.pos).length() * 0.12).min(1.0);
+        billboard(&mut gfx.batch, cam, p, 0.35 * fl * near, rgba(0.5, 0.8, 1.0, 0.7));
+        billboard(&mut gfx.batch, cam, p, 0.1 * near.max(0.3), rgba(1.0, 1.0, 1.0, 1.0));
     }
     for (k, pk) in game.pickups.iter().enumerate() {
         let p = g(pk.body.pos);
@@ -1450,14 +2347,15 @@ fn draw_play(gfx: &mut Gfx, app: &App, cam: &CamView) {
         }
     }
     if app.muzzle > 0.0 && app.death_cam.is_none() {
-        let (x, y) = (0.0, -0.43);
-        let p = unproject_ndc(cam, x, y, 0.4);
-        billboard(&mut gfx.batch, cam, p, 0.12 * app.muzzle, rgba(0.6, 0.85, 1.0, app.muzzle));
+        let p = ship_point(&game.player, (TORPEDO_PORT.0 + 0.02, 0.0, TORPEDO_PORT.1));
+        let size = 0.12 * ((p - cam.pos).length() * 0.6).min(1.0);
+        billboard(&mut gfx.batch, cam, p, size * app.muzzle, rgba(0.6, 0.85, 1.0, app.muzzle));
     }
     if game.laser.firing && game.alive() {
-        for &(x, y) in &PORTS_NDC {
-            let port = unproject_ndc(cam, x, y, 0.4);
-            billboard(&mut gfx.batch, cam, port, 0.05, rgba(0.6, 0.95, 1.0, 0.9));
+        let cockpit = app.rig.eased() < 0.5;
+        for &port in &ports {
+            let size = if cockpit { 0.05 } else { 0.035 };
+            billboard(&mut gfx.batch, cam, port, size, rgba(0.6, 0.95, 1.0, 0.9));
         }
         if game.laser.hit_enemy.is_some() || game.laser.hit_body.is_some() {
             let e = g(game.laser.end);
@@ -1480,8 +2378,11 @@ fn draw_play(gfx: &mut Gfx, app: &App, cam: &CamView) {
 
 /// The torpedo prediction arc: a dashed glowing ribbon bent by gravity, with
 /// one-second ticks, the impact cross and the predicted hit.
-fn draw_arc(gfx: &mut Gfx, cam: &CamView, f: &Forecast, t: f32) {
-    let pts: Vec<Vec3> = f.path.points.iter().map(|p| g(*p)).collect();
+/// The arc is drawn as the pilot will see it (relative to the coasting ship, in
+/// the view frame that turns with the orbit), starting at the torpedo tube.
+fn draw_arc(gfx: &mut Gfx, cam: &CamView, f: &Forecast, origin: Vec3, t: f32) {
+    let o = V3::new(origin.x as f64, origin.y as f64, origin.z as f64);
+    let pts: Vec<Vec3> = f.pilot_view(o).into_iter().map(g).collect();
     let n = pts.len().max(2) as f32;
     // soft wide glow
     ribbon(&mut gfx.batch, cam, &pts, 11.0, false, |i| {
@@ -1502,21 +2403,19 @@ fn draw_arc(gfx: &mut Gfx, cam: &CamView, f: &Forecast, t: f32) {
         let dist = (*p - cam.pos).length();
         billboard(&mut gfx.batch, cam, *p, (dist * cam.px_world * 9.0).max(0.03), with_a(ARC, 0.9 - 0.1 * (k / per_sec) as f32));
     }
-    if let Some((_, at, _)) = f.hit {
-        let p = g(at);
+    let hit_at = f.hit.map(|(_, at, tt, ship)| g(f.to_view(o, at, ship, tt)));
+    if let Some(p) = hit_at {
         let dist = (p - cam.pos).length();
         let pulse = 0.75 + 0.25 * (t * 8.0).sin();
         billboard(&mut gfx.batch, cam, p, (dist * cam.px_world * 30.0).max(BLAST_RADIUS as f32) * pulse, rgba(0.4, 1.0, 0.5, 0.6));
     }
-    if let Some((at, _)) = f.path.impact {
-        let p = g(at);
+    if let (Some(_), Some(&p)) = (f.path.impact, pts.last()) {
         let dist = (p - cam.pos).length();
         billboard(&mut gfx.batch, cam, p, (dist * cam.px_world * 24.0).max(0.2), rgba(1.0, 0.25, 0.15, 0.8));
     }
     gfx.batch.flush();
     gl_use_material(&gfx.mats.line);
-    if let Some((_, at, _)) = f.hit {
-        let p = g(at);
+    if let Some(p) = hit_at {
         ribbon(&mut gfx.batch, cam, &ring_pts(cam, p, BLAST_RADIUS as f32, 40), 2.5, true, |_| rgba(0.45, 1.0, 0.55, 0.95));
     }
 }
@@ -1657,10 +2556,11 @@ fn dash_top(sw: f32, sh: f32) -> f32 {
 }
 
 /// 2D cockpit: canopy struts, top frame and the instrument panel silhouette.
-fn draw_cockpit(sw: f32, sh: f32, shake: Vec2) {
+/// `alpha` fades the frame out during the switch to the third-person view.
+fn draw_cockpit(sw: f32, sh: f32, shake: Vec2, alpha: f32) {
     let o = shake;
-    let frame = rgba(0.035, 0.04, 0.055, 0.97);
-    let edge = rgba(0.35, 0.55, 0.75, 0.55);
+    let frame = rgba(0.035, 0.04, 0.055, 0.97 * alpha);
+    let edge = rgba(0.35, 0.55, 0.75, 0.55 * alpha);
     let dy = dash_top(sw, sh);
     // top canopy bow
     let top = [vec2(0.0, 0.0) + o, vec2(sw, 0.0) + o, vec2(sw * 0.82, 30.0) + o, vec2(sw * 0.18, 30.0) + o];
@@ -1712,11 +2612,11 @@ fn draw_cockpit(sw: f32, sh: f32, shake: Vec2) {
         let perp = vec2(-dir.y, dir.x);
         let base = vec2(px, py) - dir * 70.0;
         let tip = vec2(px, py);
-        let c = rgba(0.10, 0.11, 0.14, 1.0);
+        let c = rgba(0.10, 0.11, 0.14, alpha);
         draw_triangle(base + perp * 11.0, base - perp * 11.0, tip - perp * 5.0, c);
         draw_triangle(base + perp * 11.0, tip - perp * 5.0, tip + perp * 5.0, c);
         draw_line(base.x + perp.x * 11.0, base.y + perp.y * 11.0, tip.x + perp.x * 5.0, tip.y + perp.y * 5.0, 1.5, edge);
-        draw_circle(tip.x, tip.y, 4.0, rgba(0.05, 0.05, 0.07, 1.0));
+        draw_circle(tip.x, tip.y, 4.0, rgba(0.05, 0.05, 0.07, alpha));
     }
 }
 
@@ -1835,12 +2735,13 @@ fn draw_radar(game: &Game, cx: f32, cy: f32, r: f32, t: f32) {
     for e in &game.enemies {
         let (p, h, clipped) = to_radar(e.body.pos);
         let col = if e.kind == EnemyKind::Gunship { rgba(1.0, 0.5, 0.2, 1.0) } else { RED };
-        draw_line(p.x, p.y, p.x, p.y - h, 1.5, with_a(col, 0.7));
-        draw_circle(p.x, p.y, 1.5, with_a(col, 0.6));
         let size = if e.kind == EnemyKind::Gunship { 5.0 } else { 3.5 };
         if clipped {
-            draw_circle_lines(p.x, p.y - h, size, 1.5, col);
+            // out of range: a hollow marker on the rim, no height stalk
+            draw_circle_lines(p.x, p.y, size, 1.5, col);
         } else {
+            draw_line(p.x, p.y, p.x, p.y - h, 1.5, with_a(col, 0.7));
+            draw_circle(p.x, p.y, 1.5, with_a(col, 0.6));
             draw_circle(p.x, p.y - h, size, col);
         }
     }
@@ -1899,8 +2800,24 @@ fn draw_hud(app: &App, cam: &CamView) {
 
     // --- cockpit frame and instruments
     let shake_px = if app.shake > 0.0 { vec2((t * 63.0).sin(), (t * 71.0).cos()) * app.shake * 7.0 } else { Vec2::ZERO };
+    let view = app.rig.eased() as f32;
     if app.death_cam.is_none() {
-        draw_cockpit(sw, sh, shake_px);
+        if view < 1.0 && !app.closeup {
+            // the frame slides down and fades while the camera pulls back
+            let alpha = (1.0 - view * 1.6).clamp(0.0, 1.0);
+            draw_cockpit(sw, sh, shake_px + vec2(0.0, view * sh * 0.35), alpha);
+        }
+        if app.shield_fx > 0.0 && view < 0.5 {
+            // shield hit seen from inside: a blue shimmer at the canopy edges
+            let a = app.shield_fx * 0.5;
+            for k in 0..5 {
+                let f = a * (1.0 - k as f32 / 5.0) * 0.4;
+                let d = k as f32 * 14.0;
+                draw_rectangle(0.0, d, sw, 14.0, rgba(0.3, 0.7, 1.0, f));
+                draw_rectangle(d, 0.0, 14.0, sh, rgba(0.3, 0.7, 1.0, f));
+                draw_rectangle(sw - d - 14.0, 0.0, 14.0, sh, rgba(0.3, 0.7, 1.0, f));
+            }
+        }
         let dy = dash_top(sw, sh) + shake_px.y;
         let o = shake_px.x;
         // left MFD: shield / hull / heat
@@ -1952,8 +2869,10 @@ fn draw_hud(app: &App, cam: &CamView) {
             "演示模式：自动驾驶".to_string()
         } else if app.released {
             "鼠标已释放 · 单击或 Tab 继续驾驶".to_string()
+        } else if app.rig.mode == ViewMode::Chase {
+            "按住 Alt/中键 自由环视 · 滚轮 缩放 · V 驾驶舱视角".to_string()
         } else {
-            "Tab 释放鼠标 · P 暂停 · R 重开".to_string()
+            "Tab 释放鼠标 · V 切换视角 · P 暂停 · R 重开".to_string()
         };
         text_centered(&hint, cx + o, 20.0 + shake_px.y, 13.0, with_a(HUD_DIM, 0.85));
     }
@@ -2018,7 +2937,13 @@ fn draw_hud(app: &App, cam: &CamView) {
             }
         }
 
-        draw_crosshair(cx, cy, on_target, app.hit_marker, pl.overheat > 0.0);
+        // crosshair at the projection of the convergence point ahead of the nose
+        // (the screen centre in the cockpit)
+        let (aim, aim_front) = project(&mat, g(pp + pl.att.fwd * app.conv as f64));
+        let (ax, ay) = if aim_front { (aim.x, aim.y) } else { (cx, cy) };
+        if app.death_cam.is_none() {
+            draw_crosshair(ax, ay, on_target, app.hit_marker, pl.overheat > 0.0);
+        }
         if app.mouse_mode == MouseMode::Stick && !app.demo && !app.paused {
             let (mx, my) = mouse_position();
             draw_line(cx, cy, mx, my, 1.0, with_a(HUD, 0.35));
@@ -2052,8 +2977,15 @@ fn draw_hud(app: &App, cam: &CamView) {
     text(&format!("分数  {}", game.score), 28.0, 112.0, 17.0, WHITE);
     text_right(&format!("FPS {}", get_fps()), sw - 18.0, 58.0, 15.0, HUD_DIM);
     text_right(&format!("击毁 {}", game.kills), sw - 18.0, 78.0, 15.0, HUD_DIM);
+    let view_name = if app.rig.mode == ViewMode::Chase { "视角：第三人称" } else { "视角：驾驶舱" };
+    text_right(view_name, sw - 18.0, 98.0, 15.0, HUD);
+    let mut ry = 118.0;
+    if !game.attitude_hold {
+        text_right("姿态保持：关", sw - 18.0, ry, 15.0, AMBER);
+        ry += 20.0;
+    }
     if app.show_arc && alive {
-        text_right("弹道预测", sw - 18.0, 98.0, 15.0, ARC);
+        text_right("弹道预测", sw - 18.0, ry, 15.0, ARC);
     }
 
     // --- warnings (centre, above the crosshair)
@@ -2081,7 +3013,7 @@ fn draw_hud(app: &App, cam: &CamView) {
             warn("燃料耗尽", AMBER, false);
         }
         if let Some(f) = &app.forecast {
-            if let Some((id, _, tt)) = f.hit {
+            if let Some((id, _, tt, _)) = f.hit {
                 let name = match game.enemy(id).map(|e| e.kind) {
                     Some(EnemyKind::Gunship) => "重型炮艇",
                     _ => "无人机",
@@ -2152,6 +3084,7 @@ fn draw_hud(app: &App, cam: &CamView) {
                         ("已暂停", 44.0, WHITE),
                         ("鼠标 俯仰/偏航   Q/E 滚转   W/S 主推进   A/D 空格/Ctrl RCS", 16.0, dim),
                         ("X 制动入圆轨道   左键 激光   右键 按住预测弹道，松开发射鱼雷", 16.0, dim),
+                        ("V 切换视角   Alt/中键 自由环视   滚轮 缩放   H 轨道姿态保持", 16.0, dim),
                         ("Tab 释放鼠标   M 鼠标模式（锁定/摇杆）", 16.0, dim),
                         ("按 P / Esc 继续    按 R 重新开始", 20.0, WHITE),
                     ],
@@ -2210,9 +3143,13 @@ fn draw_title(gfx: &mut Gfx, app: &App) {
         ("左键（按住）", "激光（注意热量）"),
         ("右键", "按住显示鱼雷弹道，松开发射"),
         ("Tab · M", "释放鼠标 · 鼠标模式"),
+        ("V", "切换视角：驾驶舱 / 第三人称"),
+        ("Alt / 中键 · 滚轮", "第三人称自由环视 · 缩放"),
+        ("H", "轨道姿态保持 开 / 关"),
         ("P / Esc · R", "暂停 · 重新开始"),
     ];
     let h = rows.len() as f32 * 25.0 + 26.0;
+    let y = y.min(sh - h - 110.0).max(sh * 0.30);
     panel(x, y, w, h);
     for (k, (key, what)) in rows.iter().enumerate() {
         let yy = y + 30.0 + k as f32 * 25.0;
@@ -2270,8 +3207,10 @@ async fn run(args: Args) {
         sphere_lo: sphere_tpl(8, 12),
         sphere_hi: sphere_tpl(64, 96),
         stars: make_stars(),
-        drone: drone_tris(),
-        gunship: gunship_tris(),
+        fighter: build_fighter(),
+        drone: build_drone(),
+        gunship: build_gunship(),
+        chunks: build_chunks(),
         batch: Batch::new(),
     };
     let mut app = App::new(&args);
@@ -2318,8 +3257,16 @@ async fn run(args: Args) {
                     _ => "no".to_string(),
                 };
                 let screen = if app.screen == Screen::Title { "title" } else { "playing" };
+                let view = if app.rig.mode == ViewMode::Chase { "chase" } else { "cockpit" };
                 println!(
-                    "orbit-game: screen {screen}, wave {}, kills {}, enemies left {}, hull {:.0}, shield {:.0}, torpedoes {}, fuel {:.1}, score {}, dead: {dead}, frames {}, {shot}",
+                    "orbit-game: models fighter {} tris, drone {} tris, gunship {} tris, debris {} tris",
+                    gfx.fighter.tris(),
+                    gfx.drone.tris(),
+                    gfx.gunship.tris(),
+                    gfx.chunks.iter().map(Model::tris).sum::<usize>()
+                );
+                println!(
+                    "orbit-game: screen {screen}, view {view}, wave {}, kills {}, enemies left {}, hull {:.0}, shield {:.0}, torpedoes {}, fuel {:.1}, score {}, dead: {dead}, frames {}, {shot}",
                     gm.wave,
                     gm.kills,
                     gm.enemies.len(),

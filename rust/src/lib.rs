@@ -3,6 +3,7 @@
 //! (`combat`) of the `orbit-game` cockpit shooter "Orbit Hunter".
 
 pub mod arena;
+pub mod camera;
 pub mod combat;
 pub mod render;
 pub mod sim;
