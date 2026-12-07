@@ -83,7 +83,7 @@ fn parse_args() -> Args {
 
 fn window_conf() -> macroquad::conf::Conf {
     let mq = miniquad::conf::Conf {
-        window_title: "Orbit Courier".to_owned(),
+        window_title: "轨道快递员 Orbit Courier".to_owned(),
         window_width: 1280,
         window_height: 800,
         high_dpi: true,
@@ -1280,15 +1280,71 @@ fn draw_play(gfx: &mut Gfx, game: &Game, cam: &CamView) {
 // ---------------------------------------------------------------------------
 // HUD (2D, after set_default_camera)
 
+// UI font: a subset of Noto Sans SC (SIL OFL 1.1) holding printable ASCII plus every
+// Chinese character used in this file. Regenerate with scripts/make-ui-font.sh after
+// adding new UI text.
+static UI_FONT_BYTES: &[u8] = include_bytes!("../../assets/fonts/NotoSansSC-UI.ttf");
+
+/// Every character used by the UI is in this source file, so pre-cache from it.
+const UI_TEXT_CHARS: &str = include_str!("orbit-game.rs");
+
+thread_local! {
+    static UI_FONT: std::cell::RefCell<Option<Font>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Load the UI font once at start-up and pre-rasterise the glyphs at the sizes the HUD uses.
+fn init_ui_font() {
+    let mut font = load_ttf_font_from_bytes(UI_FONT_BYTES).expect("embedded UI font");
+    font.set_filter(FilterMode::Linear);
+    let mut chars: Vec<char> = UI_TEXT_CHARS.chars().filter(|c| !c.is_ascii()).chain((0x20u8..0x7f).map(char::from)).collect();
+    chars.sort_unstable();
+    chars.dedup();
+    for size in [14u16, 15, 16, 18, 20, 22, 24, 28, 40, 44] {
+        font.populate_font_cache(&chars, size);
+    }
+    UI_FONT.with(|f| *f.borrow_mut() = Some(font));
+}
+
+fn ui_font() -> Font {
+    UI_FONT.with(|f| f.borrow().clone().expect("init_ui_font() not called"))
+}
+
+fn measure(s: &str, size: f32) -> TextDimensions {
+    measure_text(s, Some(&ui_font()), size as u16, 1.0)
+}
+
 fn text(s: &str, x: f32, y: f32, size: f32, col: Color) -> TextDimensions {
-    let p = TextParams { font_size: size as u16, color: rgba(0.0, 0.0, 0.0, 0.7 * col.a), ..Default::default() };
+    let font = ui_font();
+    let p = TextParams { font: Some(&font), font_size: size as u16, color: rgba(0.0, 0.0, 0.0, 0.7 * col.a), ..Default::default() };
     draw_text_ex(s, x + 1.5, y + 1.5, p.clone());
     draw_text_ex(s, x, y, TextParams { color: col, ..p })
 }
 
 fn text_centered(s: &str, cx: f32, y: f32, size: f32, col: Color) {
-    let dim = measure_text(s, None, size as u16, 1.0);
+    let dim = measure(s, size);
     text(s, cx - dim.width / 2.0, y, size, col);
+}
+
+/// Display names (the physics core keeps English identifiers).
+fn zh_body(name: &str) -> &str {
+    match name {
+        "Sun" => "太阳",
+        "Mercury" => "水星",
+        "Venus" => "金星",
+        "Earth" => "地球",
+        "Mars" => "火星",
+        "Jupiter" => "木星",
+        other => other,
+    }
+}
+
+fn zh_level(name: &str) -> &str {
+    match name {
+        "First Orbit" => "初入轨道",
+        "Slingshot" => "引力弹弓",
+        "Inclination" => "倾角挑战",
+        other => other,
+    }
 }
 
 fn panel(x: f32, y: f32, w: f32, h: f32) {
@@ -1341,7 +1397,7 @@ fn draw_hud(game: &Game, cam: &CamView) {
         if front && s.x > 0.0 && s.y > 0.0 && s.x < sw && s.y < sh {
             let dist = (p - cam.pos).length();
             if dist < 160.0 {
-                text_centered(&b.name, s.x, s.y - 6.0, 15.0, rgba(0.75, 0.82, 0.92, 0.75));
+                text_centered(zh_body(&b.name), s.x, s.y - 6.0, 15.0, rgba(0.75, 0.82, 0.92, 0.75));
             }
         }
     }
@@ -1399,8 +1455,8 @@ fn draw_hud(game: &Game, cam: &CamView) {
                 let c = tip - dir * 10.0 - perp * 12.0 * pulse;
                 draw_triangle(a, b, c, Color { a: 0.9, ..CRYSTAL_COLOR });
                 draw_triangle_lines(a, b, c, 1.5, white);
-                let lbl = format!("CRYSTAL {dist:.1}");
-                let dimn = measure_text(&lbl, None, 16, 1.0);
+                let lbl = format!("晶体 {dist:.1}");
+                let dimn = measure(&lbl, 16.0);
                 let lp = tip - dir * 34.0 - vec2(dimn.width / 2.0, -5.0);
                 text(&lbl, lp.x, lp.y, 16.0, CRYSTAL_COLOR);
             }
@@ -1409,17 +1465,17 @@ fn draw_hud(game: &Game, cam: &CamView) {
 
     // --- top-left: mission panel
     panel(14.0, 14.0, 300.0, 132.0);
-    text(&format!("LEVEL {}  {}", game.level + 1, m.name.to_uppercase()), 28.0, 40.0, 22.0, HUD_ACCENT);
-    text(&format!("SCORE {:>6}", game.score()), 28.0, 66.0, 20.0, white);
+    text(&format!("第 {} 关  {}", game.level + 1, zh_level(m.name)), 28.0, 40.0, 22.0, HUD_ACCENT);
+    text(&format!("得分  {}", game.score()), 28.0, 66.0, 20.0, white);
     let n = m.crystals.len();
-    text("CRYSTALS", 28.0, 92.0, 18.0, dim);
+    text("晶体", 28.0, 92.0, 18.0, dim);
     for i in 0..n {
         diamond(128.0 + i as f32 * 22.0, 86.0, 8.0, m.collected[i], CRYSTAL_COLOR);
     }
     text(&format!("{}/{}", m.collected_count(), n), 132.0 + n as f32 * 22.0, 92.0, 18.0, white);
     // fuel bar
     let frac = (m.fuel / m.fuel_max) as f32;
-    text("FUEL", 28.0, 124.0, 18.0, dim);
+    text("燃料", 28.0, 124.0, 18.0, dim);
     let (bx, by, bw, bh) = (80.0, 110.0, 160.0, 16.0);
     draw_rectangle(bx, by, bw, bh, rgba(0.1, 0.15, 0.22, 0.9));
     let fcol = if frac > 0.5 {
@@ -1441,15 +1497,19 @@ fn draw_hud(game: &Game, cam: &CamView) {
     panel(px, 14.0, 260.0, 132.0);
     let sv = m.space.ship.vel - m.space.world.sun().vel;
     let (bi, alt) = m.space.world.nearest_surface(m.space.ship.pos);
-    text(&format!("SPEED  {:>7.2}", sv.norm()), px + 14.0, 40.0, 18.0, white);
+    text("速度", px + 14.0, 40.0, 18.0, dim);
+    text(&format!("{:.2}", sv.norm()), px + 70.0, 40.0, 18.0, white);
     let alt_col = if alt < 1.0 { rgba(1.0, 0.45, 0.3, 1.0) } else { white };
-    text(&format!("ALT    {:>7.2}  {}", alt.max(0.0), m.space.world.bodies[bi].name), px + 14.0, 64.0, 18.0, alt_col);
+    text("高度", px + 14.0, 64.0, 18.0, dim);
+    text(&format!("{:.2}  {}", alt.max(0.0), zh_body(&m.space.world.bodies[bi].name)), px + 70.0, 64.0, 18.0, alt_col);
     let warp = WARPS[game.warp];
     let warp_col = if warp > 1 { rgba(1.0, 0.8, 0.3, 1.0) } else { white };
-    text(&format!("WARP   {:>6}x", warp), px + 14.0, 88.0, 18.0, warp_col);
-    text(&format!("TIME   {:>7.2}", m.time()), px + 14.0, 112.0, 18.0, dim);
+    text("加速", px + 14.0, 88.0, 18.0, dim);
+    text(&format!("{warp}×"), px + 70.0, 88.0, 18.0, warp_col);
+    text("时间", px + 14.0, 112.0, 18.0, dim);
+    text(&format!("{:.2}", m.time()), px + 70.0, 112.0, 18.0, dim);
     text(&format!("FPS {}", get_fps()), px + 14.0, 136.0, 16.0, dim);
-    let cam_lbl = if game.cam.mode == CamMode::Chase { "CHASE CAM" } else { "SYSTEM CAM" };
+    let cam_lbl = if game.cam.mode == CamMode::Chase { "追尾视角" } else { "星系总览" };
     text(cam_lbl, px + 150.0, 136.0, 16.0, dim);
 
     // --- impact warning
@@ -1457,7 +1517,7 @@ fn draw_hud(game: &Game, cam: &CamView) {
         if let Some((_, name)) = &game.pred.impact {
             if (t * 3.0).fract() < 0.7 {
                 text_centered(
-                    &format!("IMPACT WARNING: {} AHEAD", name.to_uppercase()),
+                    &format!("撞击警告：前方将撞上{}", zh_body(name)),
                     sw / 2.0,
                     44.0,
                     24.0,
@@ -1466,19 +1526,19 @@ fn draw_hud(game: &Game, cam: &CamView) {
             }
         } else if game.pred_escapes(&m.space.world) {
             if (t * 3.0).fract() < 0.7 {
-                text_centered("ESCAPE TRAJECTORY - LEAVING THE SYSTEM", sw / 2.0, 44.0, 22.0, rgba(1.0, 0.6, 0.25, 1.0));
+                text_centered("逃逸轨道：即将飞离太阳系", sw / 2.0, 44.0, 22.0, rgba(1.0, 0.6, 0.25, 1.0));
             }
         } else if !game.pred.pickups.is_empty() {
-            text_centered("ON COURSE FOR CRYSTAL", sw / 2.0, 44.0, 20.0, rgba(0.45, 1.0, 0.55, 0.9));
+            text_centered("航线将经过晶体", sw / 2.0, 44.0, 20.0, rgba(0.45, 1.0, 0.55, 0.9));
         }
         if m.fuel <= 0.0 {
-            text_centered("OUT OF FUEL - COAST, OR PRESS R TO RESTART", sw / 2.0, 72.0, 18.0, rgba(1.0, 0.7, 0.3, 1.0));
+            text_centered("燃料耗尽：继续滑行，或按 R 重开本关", sw / 2.0, 72.0, 18.0, rgba(1.0, 0.7, 0.3, 1.0));
         }
     }
 
     // --- bottom hint
-    let hint = "W/S pitch  A/D yaw  SPACE thrust  Q/E prograde/retro  , . warp  C camera  RMB orbit  P pause  R restart";
-    let hd = measure_text(hint, None, 15, 1.0);
+    let hint = "W/S 俯仰   A/D 偏航   空格 点火   Q/E 顺行/逆行   , . 时间加速   C 视角   右键 环绕   P 暂停   R 重开";
+    let hd = measure(hint, 15.0);
     draw_rectangle(sw / 2.0 - hd.width / 2.0 - 12.0, sh - 34.0, hd.width + 24.0, 24.0, rgba(0.02, 0.05, 0.1, 0.5));
     text(hint, sw / 2.0 - hd.width / 2.0, sh - 17.0, 15.0, rgba(0.7, 0.8, 0.9, 0.85));
 
@@ -1487,28 +1547,28 @@ fn draw_hud(game: &Game, cam: &CamView) {
     let green = rgba(0.45, 1.0, 0.6, 1.0);
     match &m.status {
         Status::Crashed(name) => {
-            let l1 = format!("CRASHED INTO {}", name.to_uppercase());
-            overlay_box(&[(&l1, 40.0, red), ("Gravity always wins.", 20.0, dim), ("Press R to retry", 22.0, white)], sw, sh);
+            let l1 = format!("撞上了{}", zh_body(name));
+            overlay_box(&[(&l1, 40.0, red), ("引力总是赢家。", 20.0, dim), ("按 R 重试", 22.0, white)], sw, sh);
         }
         Status::Lost => overlay_box(
-            &[("LOST IN DEEP SPACE", 40.0, red), ("You drifted beyond 70 units from the Sun.", 20.0, dim), ("Press R to retry", 22.0, white)],
+            &[("迷失深空", 40.0, red), ("飞船离太阳超过 70 个单位。", 20.0, dim), ("按 R 重试", 22.0, white)],
             sw,
             sh,
         ),
         Status::Complete => {
             let (c, b) = game.level_score.unwrap_or((m.crystal_points, m.fuel_bonus()));
-            let l2 = format!("Crystals {:>5}", c);
-            let l3 = format!("Fuel bonus {:>5}", b);
-            let l4 = format!("Score {:>6}", game.score());
+            let l2 = format!("晶体得分  {c}");
+            let l3 = format!("燃料奖励  {b}");
+            let l4 = format!("总分  {}", game.score());
             if game.game_complete {
                 overlay_box(
                     &[
-                        ("ALL DELIVERIES COMPLETE", 40.0, green),
-                        ("You mastered orbital mechanics!", 20.0, dim),
+                        ("全部送达！", 40.0, green),
+                        ("你已掌握轨道力学！", 20.0, dim),
                         (&l2, 20.0, white),
                         (&l3, 20.0, white),
                         (&l4, 28.0, HUD_ACCENT),
-                        ("Press Enter to return to the title", 20.0, white),
+                        ("按 Enter 返回标题画面", 20.0, white),
                     ],
                     sw,
                     sh,
@@ -1516,11 +1576,11 @@ fn draw_hud(game: &Game, cam: &CamView) {
             } else {
                 overlay_box(
                     &[
-                        ("LEVEL COMPLETE", 40.0, green),
+                        ("过关！", 40.0, green),
                         (&l2, 20.0, white),
                         (&l3, 20.0, white),
                         (&l4, 28.0, HUD_ACCENT),
-                        ("Press Enter for the next level", 20.0, white),
+                        ("按 Enter 进入下一关", 20.0, white),
                     ],
                     sw,
                     sh,
@@ -1529,7 +1589,7 @@ fn draw_hud(game: &Game, cam: &CamView) {
         }
         Status::Flying => {
             if game.paused {
-                overlay_box(&[("PAUSED", 44.0, white), ("P / Esc to resume   R to restart the level", 20.0, dim)], sw, sh);
+                overlay_box(&[("已暂停", 44.0, white), ("按 P / Esc 继续    按 R 重开本关", 20.0, dim)], sw, sh);
             }
         }
     }
@@ -1549,9 +1609,9 @@ fn draw_title(gfx: &mut Gfx, game: &Game) {
     let dim = rgba(0.65, 0.75, 0.88, 1.0);
     // vignette bands for legibility
     draw_rectangle(0.0, 0.0, sw, sh * 0.32, rgba(0.0, 0.0, 0.02, 0.35));
-    let title = "ORBIT COURIER";
+    let title = "轨道快递员";
     let ts = (sw / 11.0).clamp(48.0, 110.0);
-    let dimt = measure_text(title, None, ts as u16, 1.0);
+    let dimt = measure(title, ts);
     let ty = sh * 0.2;
     // glow behind the title
     for k in 0..3 {
@@ -1560,24 +1620,24 @@ fn draw_title(gfx: &mut Gfx, game: &Game) {
             title,
             sw / 2.0 - dimt.width / 2.0,
             ty + o * 0.2,
-            TextParams { font_size: ts as u16, color: rgba(0.3, 0.7, 1.0, 0.12), ..Default::default() },
+            TextParams { font: Some(&ui_font()), font_size: ts as u16, color: rgba(0.3, 0.7, 1.0, 0.12), ..Default::default() },
         );
     }
     text(title, sw / 2.0 - dimt.width / 2.0, ty, ts, white);
-    text_centered("deliver energy crystals through a real N-body solar system", sw / 2.0, ty + 40.0, 20.0, HUD_ACCENT);
+    text_centered("ORBIT COURIER · 在真实的 N 体引力太阳系中运送能量晶体", sw / 2.0, ty + 44.0, 20.0, HUD_ACCENT);
 
     let w = 560.0f32.min(sw - 40.0);
     let x = (sw - w) / 2.0;
     let y = sh * 0.52;
     let rows = [
-        ("W / S", "pitch"),
-        ("A / D", "yaw"),
-        ("SPACE", "main engine (hold)"),
-        ("Q / E", "align prograde / retrograde"),
-        (", / .", "time warp 1x 2x 4x 8x"),
-        ("C", "chase / system camera"),
-        ("RMB drag, wheel", "orbit / zoom camera"),
-        ("P / Esc", "pause      R  restart level"),
+        ("W / S", "俯仰"),
+        ("A / D", "偏航"),
+        ("空格", "主引擎点火（按住）"),
+        ("Q / E", "自动对准顺行 / 逆行"),
+        (", / .", "时间加速 1× 2× 4× 8×"),
+        ("C", "追尾视角 / 星系总览"),
+        ("右键拖动、滚轮", "环绕 / 缩放相机"),
+        ("P / Esc", "暂停        R  重开本关"),
     ];
     let h = rows.len() as f32 * 24.0 + 28.0;
     panel(x, y, w, h);
@@ -1587,9 +1647,9 @@ fn draw_title(gfx: &mut Gfx, game: &Game) {
         text(what, x + 220.0, yy, 18.0, white);
     }
     if (game.title_t * 1.6).fract() < 0.7 {
-        text_centered("PRESS ENTER TO START", sw / 2.0, y + h + 50.0, 28.0, rgba(1.0, 0.85, 0.4, 1.0));
+        text_centered("按 Enter 开始", sw / 2.0, y + h + 50.0, 28.0, rgba(1.0, 0.85, 0.4, 1.0));
     }
-    text_centered("Watch the predicted path. Fuel is delta-v. Every crystal is worth 100.", sw / 2.0, sh - 24.0, 16.0, dim);
+    text_centered("留意预测轨迹。燃料就是 Δv。每颗晶体 100 分。", sw / 2.0, sh - 24.0, 16.0, dim);
 }
 
 // ---------------------------------------------------------------------------
@@ -1629,6 +1689,7 @@ fn save_screenshot(path: &str) -> Result<(u32, u32), String> {
 // ---------------------------------------------------------------------------
 
 async fn run(args: Args) {
+    init_ui_font();
     prevent_quit(); // Esc pauses; closing the window is handled below
     let mut gfx = Gfx {
         mats: load_materials(),

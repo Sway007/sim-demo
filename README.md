@@ -8,7 +8,7 @@ N 体引力仿真 Demo（Rust）：包含 **3D 小游戏 `orbit-game`**、**2D �
 - 积分：Velocity Verlet —— 半步速度 → 整步位置 → 重算加速度 → 半步速度。二阶精度、时间可逆、辛结构，所以长期能量不漂移。
 - 验证：总能量 `E = K + U` 相对漂移 ~1e-10；总动量 ~1e-12（初始化时扣除了质心速度）。
 
-## 3D 小游戏：Orbit Courier（orbit-game）
+## 3D 小游戏：轨道快递员 Orbit Courier（orbit-game）
 
 驾驶飞船在**真实 N 体引力**的 3D 太阳系里飞行（行星轨道带倾角），用轨道机动收集漂浮在轨道上的能量晶体。燃料以 Δv 计、有限，屏幕上的**预测轨迹**（会撞就标红）是规划机动的关键。3 关：First Orbit（地球轨道附近）→ Slingshot（木星附近）→ Inclination（倾斜轨道 + 近日晶体）。
 
@@ -29,6 +29,8 @@ cd rust && cargo run --release --bin orbit-game
 | R | 重开本关 |
 
 技巧：在轨道上顺行点火 → 对面一侧轨道升高；逆行点火 → 降低。想去倾斜轨道上的晶体，在两轨道面的交线处侧向点火。设计细节见 `docs/GAME_DESIGN.md`。
+
+界面为中文，字体是思源黑体（Noto Sans SC，SIL OFL 1.1）的子集 `rust/assets/fonts/NotoSansSC-UI.ttf`（约 114 KB，只含界面用到的字），编译时打包进可执行文件。新增中文界面文字后运行 `scripts/make-ui-font.sh` 重新生成子集（需要 `pip install fonttools`），否则新字会显示为方框。
 
 截图模式（CI 用）：`orbit-game --demo --level K --frames 300 --screenshot out.png`
 
@@ -84,6 +86,7 @@ rust/
   src/courier.rs         游戏规则：关卡、燃料、拾取、坠毁、轨迹预测 + 单元测试
   src/bin/sim-gui.rs     2D 图形界面（eframe/egui）
   src/bin/orbit-game.rs  3D 游戏（macroquad，OpenGL + 自定义着色器）
+  assets/fonts/          界面中文字体子集 + OFL 许可证
 docs/GAME_DESIGN.md      3D 游戏设计文档
 ```
 
