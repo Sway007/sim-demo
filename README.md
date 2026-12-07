@@ -8,7 +8,31 @@ N 体引力仿真 Demo（Rust）：包含 **3D 小游戏 `orbit-game`**、**2D �
 - 积分：Velocity Verlet —— 半步速度 → 整步位置 → 重算加速度 → 半步速度。二阶精度、时间可逆、辛结构，所以长期能量不漂移。
 - 验证：总能量 `E = K + U` 相对漂移 ~1e-10；总动量 ~1e-12（初始化时扣除了质心速度）。
 
-## 图形界面（sim-gui）
+## 3D 小游戏：Orbit Courier（orbit-game）
+
+驾驶飞船在**真实 N 体引力**的 3D 太阳系里飞行（行星轨道带倾角），用轨道机动收集漂浮在轨道上的能量晶体。燃料以 Δv 计、有限，屏幕上的**预测轨迹**（会撞就标红）是规划机动的关键。3 关：First Orbit（地球轨道附近）→ Slingshot（木星附近）→ Inclination（倾斜轨道 + 近日晶体）。
+
+```bash
+cd rust && cargo run --release --bin orbit-game
+```
+
+| 键 | 作用 |
+|---|---|
+| Enter | 开始 / 下一关 |
+| W / S、A / D | 俯仰、偏航 |
+| Space（按住） | 主引擎点火 |
+| Q / E | 自动对准顺行（加速）/ 逆行（减速） |
+| , / . | 时间加速 1× / 2× / 4× / 8× |
+| C | 追尾视角 / 星系总览 |
+| 右键拖动、滚轮 | 环绕、缩放相机 |
+| P / Esc | 暂停 |
+| R | 重开本关 |
+
+技巧：在轨道上顺行点火 → 对面一侧轨道升高；逆行点火 → 降低。想去倾斜轨道上的晶体，在两轨道面的交线处侧向点火。设计细节见 `docs/GAME_DESIGN.md`。
+
+截图模式（CI 用）：`orbit-game --demo --level K --frames 300 --screenshot out.png`
+
+## 2D 图形界面（sim-gui）
 
 | 操作 | 效果 |
 |---|---|
@@ -29,6 +53,7 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh   # 已安装可�
 cd rust
 cargo build --release
 cargo test --release
+./target/release/orbit-game     # 3D 游戏
 ./target/release/sim-gui        # 2D 图形界面
 ./target/release/sim-demo --animate   # 命令行版
 ```
@@ -55,7 +80,10 @@ rust/
   src/sim.rs             受力、积分、能量/动量、初始条件 + 单元测试
   src/render.rs          ASCII 渲染
   src/main.rs            CLI（sim-demo）
+  src/vec3.rs, sim3d.rs  3D 向量与 3D N 体世界（飞船为测试粒子）+ 单元测试
+  src/courier.rs         游戏规则：关卡、燃料、拾取、坠毁、轨迹预测 + 单元测试
   src/bin/sim-gui.rs     2D 图形界面（eframe/egui）
+  src/bin/orbit-game.rs  3D 游戏（macroquad，OpenGL + 自定义着色器）
 docs/GAME_DESIGN.md      3D 游戏设计文档
 ```
 

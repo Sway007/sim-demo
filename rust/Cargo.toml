@@ -18,12 +18,18 @@ path = "src/main.rs"
 name = "sim-gui"
 path = "src/bin/sim-gui.rs"
 
+[[bin]]
+name = "orbit-game"
+path = "src/bin/orbit-game.rs"
+
 [dependencies]
 # GUI only (the library and the `sim-demo` CLI use none of these).
 # glow (OpenGL) renderer instead of wgpu: works under Xvfb/Mesa and on macOS via CGL.
 eframe = { version = "=0.38.0", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
 egui_plot = "=0.39.0"
 png = "0.18"
+# orbit-game only: pure-Rust OpenGL engine (miniquad). No audio -> no ALSA needed.
+macroquad = { version = "=0.4.16", default-features = false }
 
 [profile.release]
 opt-level = 3
