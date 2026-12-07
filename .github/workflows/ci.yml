@@ -35,6 +35,7 @@ jobs:
         run: |
           OUT="$HOME/sim-demo-ci/run-${{ github.run_number }}"; mkdir -p "$OUT"
           ./build/sim-gui --frames 180 --screenshot "$OUT/cpp-gui.png"
+          for L in 1 2 3; do ./build/orbit-game --demo --level $L --frames 300 --screenshot "$OUT/cpp-game-L$L.png"; done
 
   rust:
     runs-on: [self-hosted, macOS, ARM64]
@@ -59,3 +60,4 @@ jobs:
         run: |
           OUT="$HOME/sim-demo-ci/run-${{ github.run_number }}"; mkdir -p "$OUT"
           ./target/release/sim-gui --frames 180 --screenshot "$OUT/rust-gui.png"
+          for L in 1 2 3; do ./target/release/orbit-game --demo --level $L --frames 300 --screenshot "$OUT/rust-game-L$L.png"; done
