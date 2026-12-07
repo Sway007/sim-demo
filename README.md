@@ -8,31 +8,36 @@ N 体引力仿真 Demo（Rust）：包含 **3D 小游戏 `orbit-game`**、**2D �
 - 积分：Velocity Verlet —— 半步速度 → 整步位置 → 重算加速度 → 半步速度。二阶精度、时间可逆、辛结构，所以长期能量不漂移。
 - 验证：总能量 `E = K + U` 相对漂移 ~1e-10；总动量 ~1e-12（初始化时扣除了质心速度）。
 
-## 3D 小游戏：轨道快递员 Orbit Courier（orbit-game）
+## 3D 太空射击游戏：轨道猎手 Orbit Hunter（orbit-game）
 
-驾驶飞船在**真实 N 体引力**的 3D 太阳系里飞行（行星轨道带倾角），用轨道机动收集漂浮在轨道上的能量晶体。燃料以 Δv 计、有限，屏幕上的**预测轨迹**（会撞就标红）是规划机动的关键。3 关：First Orbit（地球轨道附近）→ Slingshot（木星附近）→ Inclination（倾斜轨道 + 近日晶体）。
+在一颗气态巨行星（克洛诺斯）和两颗卫星的**真实 N 体引力场**里驾驶战机格斗。飞船、敌机、等离子弹、鱼雷全部受引力影响——**鱼雷沿弯曲弹道飞行**，按住右键能看到预测弧线。可随时在**驾驶舱第一人称**和**第三人称**之间切换（V 键）。3 波敌人：无人机 → 多倾角无人机 → 无人机 + 重型炮艇。
 
 ```bash
 cd rust && cargo run --release --bin orbit-game
 ```
 
-| 键 | 作用 |
+| 输入 | 作用 |
 |---|---|
-| Enter | 开始 / 下一关 |
-| W / S、A / D | 俯仰、偏航 |
-| Space（按住） | 主引擎点火 |
-| Q / E | 自动对准顺行（加速）/ 逆行（减速） |
-| , / . | 时间加速 1× / 2× / 4× / 8× |
-| C | 追尾视角 / 星系总览 |
-| 右键拖动、滚轮 | 环绕、缩放相机 |
+| Enter | 开始 / 下一波 |
+| 鼠标 | 瞄准（俯仰 / 偏航），Q / E 滚转 |
+| W / S | 前进 / 后退推进 |
+| A / D、Space / Ctrl | 侧向、上下推进 |
+| X（按住） | 制动，回到绕最近天体的圆轨道 |
+| 左键（按住） | 激光（会过热） |
+| 右键 | 按住看鱼雷弹道，松开发射 |
+| V | 切换 驾驶舱 ⇄ 第三人称 |
+| Alt / 中键（第三人称） | 绕飞机自由环视；滚轮缩放 |
+| H | 轨道姿态保持开 / 关 |
+| M | 鼠标模式：锁定指针 ⇄ 虚拟摇杆 |
+| Tab | 释放 / 锁定鼠标指针 |
 | P / Esc | 暂停 |
-| R | 重开本关 |
+| R | 重开 |
 
-技巧：在轨道上顺行点火 → 对面一侧轨道升高；逆行点火 → 降低。想去倾斜轨道上的晶体，在两轨道面的交线处侧向点火。设计细节见 `docs/GAME_DESIGN.md`。
+模型全部由代码程序化生成（战机 686 个三角形、无人机 290、炮艇 536），无外部模型文件。设计细节见 `docs/GAME_DESIGN.md`。
 
-界面为中文，字体是思源黑体（Noto Sans SC，SIL OFL 1.1）的子集 `rust/assets/fonts/NotoSansSC-UI.ttf`（约 114 KB，只含界面用到的字），编译时打包进可执行文件。新增中文界面文字后运行 `scripts/make-ui-font.sh` 重新生成子集（需要 `pip install fonttools`），否则新字会显示为方框。
+界面为中文，字体是思源黑体（Noto Sans SC，SIL OFL 1.1）的子集 `rust/assets/fonts/NotoSansSC-UI.ttf`，编译时打包进可执行文件。新增中文界面文字后运行 `scripts/make-ui-font.sh` 重新生成子集（需要 `pip install fonttools`），否则新字会显示为方框。
 
-截图模式（CI 用）：`orbit-game --demo --level K --frames 300 --screenshot out.png`
+截图模式（CI 用）：`orbit-game --demo --level K [--view chase] --frames 300 --screenshot out.png`
 
 ## 2D 图形界面（sim-gui）
 
@@ -55,7 +60,7 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh   # 已安装可�
 cd rust
 cargo build --release
 cargo test --release
-./target/release/orbit-game     # 3D 游戏
+./target/release/orbit-game     # 3D 太空射击游戏
 ./target/release/sim-gui        # 2D 图形界面
 ./target/release/sim-demo --animate   # 命令行版
 ```
@@ -82,10 +87,12 @@ rust/
   src/sim.rs             受力、积分、能量/动量、初始条件 + 单元测试
   src/render.rs          ASCII 渲染
   src/main.rs            CLI（sim-demo）
-  src/vec3.rs, sim3d.rs  3D 向量与 3D N 体世界（飞船为测试粒子）+ 单元测试
-  src/courier.rs         游戏规则：关卡、燃料、拾取、坠毁、轨迹预测 + 单元测试
+  src/vec3.rs, sim3d.rs  3D 向量与 3D N 体世界（测试粒子）+ 单元测试
+  src/arena.rs           战场：克洛诺斯 + 两颗卫星的引力系统
+  src/combat.rs          游戏规则：武器、敌机 AI、波次、伤害、拾取、演示自动驾驶 + 单元测试
+  src/camera.rs          驾驶舱 / 第三人称相机
   src/bin/sim-gui.rs     2D 图形界面（eframe/egui）
-  src/bin/orbit-game.rs  3D 游戏（macroquad，OpenGL + 自定义着色器）
+  src/bin/orbit-game.rs  3D 游戏：渲染、输入、HUD、模型、特效（macroquad，OpenGL + 自定义着色器）
   assets/fonts/          界面中文字体子集 + OFL 许可证
 docs/GAME_DESIGN.md      3D 游戏设计文档
 ```

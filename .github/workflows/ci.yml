@@ -37,3 +37,4 @@ jobs:
           OUT="$HOME/sim-demo-ci/run-${{ github.run_number }}"; mkdir -p "$OUT"
           ./target/release/sim-gui --frames 180 --screenshot "$OUT/rust-gui.png"
           for L in 1 2 3; do ./target/release/orbit-game --demo --level $L --frames 300 --screenshot "$OUT/rust-game-L$L.png"; done
+          ./target/release/orbit-game --demo --level 1 --view chase --frames 300 --screenshot "$OUT/rust-game-L1-chase.png"
