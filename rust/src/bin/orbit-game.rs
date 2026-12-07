@@ -9,10 +9,16 @@
 //! Two camera modes (V): the cockpit, and a third-person chase camera with
 //! free look (Alt / middle mouse) and zoom (wheel); see `sim_demo::camera`.
 //!
-//! Screenshot / CI mode: `orbit-game --demo --frames N --screenshot out.png [--level K] [--view chase]`.
+//! Screenshot / CI mode: `orbit-game --demo --frames N --screenshot out.png [--level K] [--view chase]`
+//! (silent unless `--sound`). App icon: `orbit-game --icon out.png`.
+//!
+//! Sound: every effect is synthesised at start-up by `sim_demo::sfx` and played
+//! through macroquad's audio (quad-snd); see `Audio` below. N toggles mute.
 
 use std::f32::consts::PI;
+use std::sync::atomic::{AtomicBool, Ordering};
 
+use macroquad::audio::{load_sound_from_bytes, play_sound, set_sound_volume, PlaySoundParams, Sound};
 use macroquad::miniquad::{self, BlendFactor, BlendState, BlendValue, Equation};
 use macroquad::prelude::*;
 use sim_demo::arena::{self, KRONOS, LOST_GRACE, LOST_RADIUS, TIME_SCALE};
@@ -22,6 +28,7 @@ use sim_demo::combat::{
     FUEL_MAX, GUNSHIP_BARRELS, GUN_PORTS, HULL_MAX, MAIN_THRUST, RCS_THRUST, SHIELD_MAX, TORPEDO_PORT,
     TORPEDO_PREDICT_STEPS, TORPEDO_SPEED,
 };
+use sim_demo::sfx::{self, Sfx};
 use sim_demo::sim3d::World3;
 use sim_demo::vec3::Vec3 as V3;
 
@@ -30,7 +37,9 @@ use sim_demo::vec3::Vec3 as V3;
 
 const USAGE: &str = "\
 Usage: orbit-game [--demo] [--level K] [--view cockpit|chase] [--zoom Z] [--closeup]
-                  [--frames N] [--screenshot out.png] [--title]
+                  [--frames N] [--screenshot out.png] [--title] [--sound | --no-sound]
+       orbit-game --icon out.png
+       orbit-game --dump-sfx DIR
 
 Orbit Hunter: a first-person cockpit space shooter in a real N-body gravity field.
 
@@ -50,6 +59,13 @@ Options:
   --screenshot PATH    Save the window (physical pixels) as PNG after the
                        last frame (implies --frames 300 if not given).
   --title              Show the title screen (default without --demo).
+  --sound              Play sound in --demo / --frames / --screenshot runs too
+                       (those are silent by default: nothing is loaded or played).
+  --no-sound           No sound at all, also in normal play.
+  --icon PATH          Render the app icon (a 1024x1024 hero shot of the fighter
+                       above Kronos, no HUD; 2048 on Retina) to PATH and exit.
+  --dump-sfx DIR       Write every synthesised sound effect to DIR as WAV, print
+                       duration / peak / RMS and exit (no window).
   -h, --help           Print this help.
 
 Controls: mouse look (pitch / yaw), Q/E roll, W/S main engine, A/D and
@@ -57,7 +73,8 @@ Space/Ctrl RCS, X brake to a circular orbit, left mouse laser, right mouse
 hold = torpedo arc / release = launch, V cockpit / third-person view, Alt or
 middle mouse (held, third person) free look around the ship, wheel zoom,
 H orbital attitude hold on / off, Tab release / lock mouse, M mouse mode
-(locked / virtual stick), P/Esc pause, R restart, Enter start / next wave.";
+(locked / virtual stick), N mute / unmute, P/Esc pause, R restart, Enter
+start / next wave. If no audio device can be opened the game runs silently.";
 
 #[derive(Clone, Debug)]
 struct Args {
@@ -68,10 +85,34 @@ struct Args {
     view: ViewMode,
     zoom: Option<f64>,
     closeup: bool,
+    /// `--sound` (Some(true)) / `--no-sound` (Some(false)); None = by mode.
+    sound: Option<bool>,
+    icon: Option<String>,
+    dump_sfx: Option<String>,
+}
+
+impl Args {
+    /// Interactive play has sound; demo / screenshot / icon runs are silent
+    /// unless `--sound` asks for it.
+    fn wants_sound(&self) -> bool {
+        let automated = self.demo || self.frames.is_some() || self.screenshot.is_some() || self.icon.is_some();
+        self.sound.unwrap_or(!automated) && self.icon.is_none()
+    }
 }
 
 fn parse_args() -> Args {
-    let mut a = Args { demo: false, level: 1, frames: None, screenshot: None, view: ViewMode::Cockpit, zoom: None, closeup: false };
+    let mut a = Args {
+        demo: false,
+        level: 1,
+        frames: None,
+        screenshot: None,
+        view: ViewMode::Cockpit,
+        zoom: None,
+        closeup: false,
+        sound: None,
+        icon: None,
+        dump_sfx: None,
+    };
     let mut it = std::env::args().skip(1);
     let fail = |msg: String| -> ! {
         eprintln!("{msg}\n\n{USAGE}");
@@ -99,6 +140,10 @@ fn parse_args() -> Args {
                 }
             }
             "--closeup" => a.closeup = true,
+            "--sound" => a.sound = Some(true),
+            "--no-sound" => a.sound = Some(false),
+            "--icon" => a.icon = Some(val()),
+            "--dump-sfx" => a.dump_sfx = Some(val()),
             "--zoom" => {
                 let z: f64 = val().parse().unwrap_or_else(|_| fail("--zoom <ship lengths>".into()));
                 if !(ZOOM_MIN..=ZOOM_MAX).contains(&z) {
@@ -119,14 +164,15 @@ fn parse_args() -> Args {
     a
 }
 
-fn window_conf() -> macroquad::conf::Conf {
+fn window_conf(icon: bool) -> macroquad::conf::Conf {
+    let (w, h) = if icon { (ICON_SIZE, ICON_SIZE) } else { (1280, 800) };
     let mq = miniquad::conf::Conf {
         window_title: "轨道猎手 Orbit Hunter".to_owned(),
-        window_width: 1280,
-        window_height: 800,
+        window_width: w,
+        window_height: h,
         high_dpi: true,
-        sample_count: 4,
-        window_resizable: true,
+        sample_count: if icon { 8 } else { 4 },
+        window_resizable: !icon,
         ..Default::default()
     };
     let mut c = macroquad::conf::Conf::from(mq);
@@ -137,7 +183,44 @@ fn window_conf() -> macroquad::conf::Conf {
 
 fn main() {
     let args = parse_args();
-    macroquad::Window::from_config(window_conf(), run(args));
+    if let Some(dir) = &args.dump_sfx {
+        std::process::exit(match dump_sfx(dir) {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("orbit-game: --dump-sfx: {e}");
+                1
+            }
+        });
+    }
+    // macroquad creates its audio context with the window, whatever the mode:
+    // guard it before that happens (see `install_audio_guards`).
+    install_audio_guards(args.wants_sound());
+    if let Some(path) = args.icon.clone() {
+        macroquad::Window::from_config(window_conf(true), run_icon(path));
+    } else {
+        macroquad::Window::from_config(window_conf(false), run(args));
+    }
+}
+
+/// `--dump-sfx DIR`: every synthesised sound as a WAV file, with statistics.
+fn dump_sfx(dir: &str) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("{dir}: {e}"))?;
+    let mut total = 0.0;
+    for s in Sfx::ALL {
+        let pcm = s.synth();
+        let path = std::path::Path::new(dir).join(format!("{}.wav", s.name()));
+        std::fs::write(&path, sfx::wav_bytes(&pcm)).map_err(|e| format!("{}: {e}", path.display()))?;
+        let (dur, peak, rms) = sfx::stats(&pcm);
+        total += dur;
+        println!(
+            "{:18} {:5} {dur:5.2} s  peak {peak:6.1} dBFS  rms {rms:6.1} dBFS  mix {:.2}",
+            s.name(),
+            if s.looped() { "loop" } else { "" },
+            s.volume()
+        );
+    }
+    println!("orbit-game: wrote {} sounds ({total:.1} s of audio) to {dir}", Sfx::ALL.len());
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1285,6 +1368,11 @@ struct App {
     debris: Vec<Debris>,
     last_blast_vel: Vec3,
     closeup: bool,
+    // sound
+    sound: SoundMode,
+    muted: bool,
+    /// One-shots requested this frame (played by `Audio::frame`).
+    sfx: Vec<SfxCue>,
 }
 
 impl App {
@@ -1335,7 +1423,33 @@ impl App {
             debris: Vec::new(),
             last_blast_vel: Vec3::ZERO,
             closeup: args.closeup,
+            sound: if !args.wants_sound() {
+                SoundMode::Off
+            } else if AUDIO_FAILED.load(Ordering::Relaxed) {
+                SoundMode::Unavailable
+            } else {
+                SoundMode::On
+            },
+            muted: false,
+            sfx: Vec::new(),
         }
+    }
+
+    /// The HUD shows 静音 when sound is wanted but muted or unavailable.
+    fn shows_muted(&self) -> bool {
+        self.sound == SoundMode::Unavailable || (self.sound == SoundMode::On && self.muted)
+    }
+
+    /// Queue a one-shot sound (volume 0..1, before mix levels).
+    fn cue(&mut self, sfx: Sfx, vol: f32) {
+        self.sfx.push(SfxCue { sfx, vol });
+    }
+
+    /// Queue a sound at world position `pos`, attenuated by its distance to the
+    /// ship (`reach` = distance of half volume).
+    fn cue_at(&mut self, sfx: Sfx, pos: V3, reach: f64, vol: f32) {
+        let d = (pos - self.game.player.body.pos).norm();
+        self.cue(sfx, vol * sfx::attenuation(d, reach));
     }
 
     fn restart(&mut self, wave: usize) {
@@ -1378,6 +1492,18 @@ impl App {
     fn update(&mut self, dt: f32) {
         self.time += dt;
         self.frame += 1;
+        if is_key_pressed(KeyCode::N) && self.sound != SoundMode::Off {
+            self.muted = !self.muted;
+            let msg = if self.sound == SoundMode::Unavailable {
+                "未检测到音频设备：静音运行"
+            } else if self.muted {
+                "声音：静音"
+            } else {
+                "声音：开"
+            };
+            self.toast(msg.into(), HUD);
+            self.cue(Sfx::UiClick, 1.0);
+        }
         match self.screen {
             Screen::Title => {
                 self.title_t += dt;
@@ -1388,6 +1514,7 @@ impl App {
                     self.screen = Screen::Playing;
                     self.released = false;
                     self.restart(self.start_wave);
+                    self.cue(Sfx::UiClick, 1.0);
                 }
             }
             Screen::Playing => self.update_play(dt),
@@ -1450,9 +1577,11 @@ impl App {
         // --- meta keys
         if (is_key_pressed(KeyCode::P) || is_key_pressed(KeyCode::Escape)) && alive {
             self.paused = !self.paused;
+            self.cue(Sfx::UiPause, 1.0);
         }
         if is_key_pressed(KeyCode::R) {
             self.restart(self.start_wave);
+            self.cue(Sfx::UiClick, 1.0);
             return;
         }
         if is_key_pressed(KeyCode::Tab) {
@@ -1485,9 +1614,13 @@ impl App {
         }
         if is_key_pressed(KeyCode::Enter) || is_key_pressed(KeyCode::KpEnter) {
             match self.game.phase {
-                Phase::WaveClear { .. } => self.game.next_wave(),
+                Phase::WaveClear { .. } => {
+                    self.game.next_wave();
+                    self.cue(Sfx::UiClick, 1.0);
+                }
                 Phase::Victory { .. } => {
                     self.screen = Screen::Title;
+                    self.cue(Sfx::UiClick, 1.0);
                     return;
                 }
                 _ => {}
@@ -1606,9 +1739,20 @@ impl App {
     fn handle_events(&mut self) {
         let events = std::mem::take(&mut self.game.events);
         let cam_pos = g(self.game.player.body.pos);
+        // an enemy's death explosion comes with a Kill at the same position
+        let kills: Vec<(V3, EnemyKind)> = events
+            .iter()
+            .filter_map(|e| if let Event::Kill { pos, kind, .. } = e { Some((*pos, *kind)) } else { None })
+            .collect();
         for e in events {
             match e {
                 Event::Explosion { pos, vel, big } => {
+                    match kills.iter().find(|(kp, _)| (*kp - pos).norm() < 1e-9) {
+                        Some((_, EnemyKind::Gunship)) => self.cue_at(Sfx::ExplosionBig, pos, 6.0, 1.0),
+                        Some((_, EnemyKind::Drone)) => self.cue_at(Sfx::ExplosionSmall, pos, 6.0, 1.0),
+                        None if big => self.cue_at(Sfx::ExplosionBig, pos, 6.0, 1.0),
+                        None => self.cue_at(Sfx::TorpedoBoom, pos, 6.0, 1.0),
+                    }
                     let p = g(pos);
                     let v = g(vel) * TIME_SCALE as f32;
                     self.last_blast_vel = v;
@@ -1649,6 +1793,8 @@ impl App {
                     self.hit_marker = 1.0;
                 }
                 Event::PlayerHit { damage } => {
+                    let loud = (0.6 + damage as f32 / 30.0).min(1.0);
+                    self.cue(if self.game.player.shield > 0.0 { Sfx::ShieldHit } else { Sfx::HullHit }, loud);
                     let pl = &self.game.player;
                     if pl.shield > 0.0 {
                         // absorbed by the shield: shimmer, softer jolt
@@ -1673,6 +1819,7 @@ impl App {
                     self.shake = (self.shake + damage as f32 / 25.0).min(1.0);
                 }
                 Event::Kill { pos, kind, score } => {
+                    self.cue_at(Sfx::Crackle, pos, 3.0, if kind == EnemyKind::Gunship { 1.0 } else { 0.7 });
                     // tumbling hull fragments
                     let (n, r) = if kind == EnemyKind::Gunship { (24, 0.6f32) } else { (11, 0.3) };
                     let p = g(pos);
@@ -1695,6 +1842,14 @@ impl App {
                     self.toast(format!("击毁{name}  +{score}"), AMBER);
                 }
                 Event::Picked { pos, kind } => {
+                    self.cue(
+                        match kind {
+                            PickupKind::Hull => Sfx::PickupHull,
+                            PickupKind::Torpedoes => Sfx::PickupTorpedoes,
+                            PickupKind::Fuel => Sfx::PickupFuel,
+                        },
+                        1.0,
+                    );
                     let (t, c) = match kind {
                         PickupKind::Hull => ("船体 +30", pickup_color(kind)),
                         PickupKind::Torpedoes => ("鱼雷 +2", pickup_color(kind)),
@@ -1703,9 +1858,17 @@ impl App {
                     self.popups.push(Popup { pos: g(pos), age: 0.0, text: t.into(), col: c });
                     self.toast(format!("拾取补给：{t}"), c);
                 }
-                Event::TorpedoLaunched => self.muzzle = 1.0,
-                Event::Overheated => self.toast("激光过热！冷却中".into(), RED),
+                Event::TorpedoLaunched => {
+                    self.muzzle = 1.0;
+                    self.cue(Sfx::TorpedoLaunch, 1.0);
+                }
+                Event::Overheated => {
+                    self.toast("激光过热！冷却中".into(), RED);
+                    self.cue(Sfx::Overheat, 1.0);
+                    self.cue(Sfx::CoolHiss, 1.0);
+                }
                 Event::EnemyFired { pos } => {
+                    self.cue_at(Sfx::Bolt, pos, 2.5, 1.0);
                     let p = g(pos);
                     self.particles.push(Particle {
                         pos: p,
@@ -1717,6 +1880,7 @@ impl App {
                     });
                 }
                 Event::WaveCleared { wave, bonus } => {
+                    self.cue(Sfx::Fanfare, 1.0);
                     if wave < combat::WAVES {
                         self.toast(format!("第 {wave} 波清除！奖励 +{bonus}"), GREEN);
                     }
@@ -1727,6 +1891,7 @@ impl App {
                     }
                 }
                 Event::Died => {
+                    self.cue(Sfx::DeathSting, 1.0);
                     let pl = &self.game.player;
                     let p = g(pl.body.pos);
                     let f = g(pl.att.fwd);
@@ -1981,6 +2146,248 @@ impl App {
             }
         }
         view_basis(g(pos), f, u, FOVY)
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// Sound
+//
+// macroquad (feature "audio") always creates a quad-snd context together with
+// the window. On Linux that spawns a thread which opens ALSA's "default" PCM
+// and panics if there is no device (Xvfb / CI); on macOS it opens a CoreAudio
+// output queue. The game therefore
+//  * never calls any audio function unless sound is wanted (demo, screenshot
+//    and icon runs are silent by default; `--sound` / `--no-sound`),
+//  * installs a panic hook that turns quad-snd's audio-thread panic into a
+//    flag (`AUDIO_FAILED`) and one line on stderr (only if sound was wanted),
+//  * silences libasound's own error messages (Linux), and
+//  * stops talking to the mixer once the flag is set (quad-snd would print
+//    "Audio thread died" for every message sent to a dead thread).
+// Volume changes reach the mixer once per 4096-frame block (~93 ms), so loops
+// play continuously from start-up and are only faded in and out (no clicks).
+
+/// Set when quad-snd's audio thread died (no device): run silently.
+static AUDIO_FAILED: AtomicBool = AtomicBool::new(false);
+/// Whether the user asked for sound (decides if the failure is reported).
+static AUDIO_WANTED: AtomicBool = AtomicBool::new(false);
+
+/// Master volume applied on top of every effect's mix level.
+const MASTER_VOLUME: f32 = 0.7;
+
+fn install_audio_guards(wanted: bool) {
+    AUDIO_WANTED.store(wanted, Ordering::Relaxed);
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let from_audio = info.location().is_some_and(|l| l.file().contains("quad-snd") || l.file().contains("quad_snd"));
+        if from_audio && std::thread::current().name() != Some("main") {
+            AUDIO_FAILED.store(true, Ordering::Relaxed);
+            if AUDIO_WANTED.load(Ordering::Relaxed) {
+                let msg = info
+                    .payload()
+                    .downcast_ref::<&str>()
+                    .map(|s| s.to_string())
+                    .or_else(|| info.payload().downcast_ref::<String>().cloned())
+                    .unwrap_or_default();
+                eprintln!("orbit-game: audio unavailable ({msg}); running silently");
+            }
+            return;
+        }
+        default_hook(info);
+    }));
+    #[cfg(target_os = "linux")]
+    silence_alsa_errors();
+}
+
+/// libasound prints every failed device probe to stderr; the game reports a
+/// missing device itself (one line, and only when sound was wanted).
+#[cfg(target_os = "linux")]
+fn silence_alsa_errors() {
+    use std::os::raw::{c_char, c_int};
+    // The real handler type is variadic; a handler that ignores the variadic
+    // tail is call-compatible on the Linux ABIs (x86-64 SysV, AArch64).
+    type Handler = unsafe extern "C" fn(*const c_char, c_int, *const c_char, c_int, *const c_char);
+    unsafe extern "C" fn quiet(_: *const c_char, _: c_int, _: *const c_char, _: c_int, _: *const c_char) {}
+    #[link(name = "asound")]
+    extern "C" {
+        fn snd_lib_error_set_handler(handler: Option<Handler>) -> c_int;
+    }
+    unsafe {
+        snd_lib_error_set_handler(Some(quiet));
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum SoundMode {
+    /// Demo / screenshot / `--no-sound`: the audio is never touched.
+    Off,
+    /// Sound wanted but no device could be opened.
+    Unavailable,
+    On,
+}
+
+/// A one-shot sound requested by the game (volume 0..1 before mix levels).
+struct SfxCue {
+    sfx: Sfx,
+    vol: f32,
+}
+
+/// Loops and the role they play.
+const LOOPS: [Sfx; 6] = [Sfx::LaserLo, Sfx::LaserHi, Sfx::EngineLo, Sfx::EngineHi, Sfx::Alarm, Sfx::Ambient];
+
+struct Audio {
+    /// Indexed by `Sfx::index`; empty while the sound is off.
+    sounds: Vec<Sound>,
+    /// Voice book-keeping per voice group (indexed by `Sfx::index` of the group).
+    voices: Vec<sfx::Voices>,
+    /// Smoothed loop levels (0..1 before mix levels) and what the mixer last got.
+    level: [f32; LOOPS.len()],
+    sent: [f32; LOOPS.len()],
+    clock: f64,
+    laser_was: bool,
+    rcs_was: bool,
+    rcs_t: f32,
+    warn_t: f32,
+}
+
+impl Audio {
+    /// Synthesise and load every sound (only when sound is wanted and the
+    /// device is alive) and start the loops at volume 0.
+    async fn new(mode: SoundMode) -> Self {
+        let mut a = Audio {
+            sounds: Vec::new(),
+            voices: vec![sfx::Voices::default(); Sfx::ALL.len()],
+            level: [0.0; LOOPS.len()],
+            sent: [0.0; LOOPS.len()],
+            clock: 0.0,
+            laser_was: false,
+            rcs_was: false,
+            rcs_t: 0.0,
+            warn_t: 0.0,
+        };
+        if mode != SoundMode::On {
+            return a;
+        }
+        let wavs: Vec<Vec<u8>> = Sfx::ALL.iter().map(|s| s.wav()).collect();
+        if AUDIO_FAILED.load(Ordering::Relaxed) {
+            return a;
+        }
+        for w in &wavs {
+            match load_sound_from_bytes(w).await {
+                Ok(snd) => a.sounds.push(snd),
+                Err(e) => {
+                    eprintln!("orbit-game: could not load a sound ({e:?}); running silently");
+                    a.forget();
+                    return a;
+                }
+            }
+        }
+        for s in LOOPS {
+            play_sound(&a.sounds[s.index()], PlaySoundParams { looped: true, volume: 0.0 });
+        }
+        a
+    }
+
+    fn live(&self) -> bool {
+        !self.sounds.is_empty() && !AUDIO_FAILED.load(Ordering::Relaxed)
+    }
+
+    /// Drop the sounds without telling a dead mixer (avoids its console spam).
+    fn forget(&mut self) {
+        std::mem::forget(std::mem::take(&mut self.sounds));
+    }
+
+    /// Play the queued one-shots and steer the loops from the game state.
+    fn frame(&mut self, app: &mut App, dt: f32) {
+        let cues = std::mem::take(&mut app.sfx);
+        if self.sounds.is_empty() {
+            return;
+        }
+        if AUDIO_FAILED.load(Ordering::Relaxed) {
+            self.forget();
+            app.sound = SoundMode::Unavailable;
+            app.toast("未检测到音频设备：静音运行".into(), AMBER);
+            return;
+        }
+        self.clock += dt as f64;
+        let muted = app.muted;
+        if !muted {
+            for c in &cues {
+                self.play(c.sfx, c.vol);
+            }
+        }
+
+        // --- continuous sounds
+        let playing = app.screen == Screen::Playing && !app.paused;
+        let alive = playing && app.game.alive();
+        let pl = &app.game.player;
+        let lt = pl.att.to_local(pl.thrust);
+        let main = if alive { (lt.x / MAIN_THRUST).clamp(0.0, 1.0) as f32 } else { 0.0 };
+        let rcs = if alive { (lt.y.abs().max(lt.z.abs()).max(-lt.x) / RCS_THRUST) as f32 } else { 0.0 };
+        let firing = alive && app.game.laser.firing;
+        let heat = pl.heat as f32;
+        let (lo, hi) = sfx::crossfade(heat);
+        let (elo, ehi) = sfx::crossfade(main);
+        let engine = main.powf(0.7);
+        let alarm = alive && pl.hull < 25.0 && matches!(app.game.phase, Phase::Combat | Phase::WaveClear { .. });
+        let fire = if firing { 1.0 } else { 0.0 };
+        let targets = [fire * lo, fire * hi, engine * elo, engine * ehi, alarm as i32 as f32, 1.0];
+        // attack / release time constants: laser snappy, engine smooth
+        let taus = [(0.03, 0.06), (0.03, 0.06), (0.12, 0.25), (0.12, 0.25), (0.05, 0.1), (1.0, 1.0)];
+        for (k, s) in LOOPS.iter().enumerate() {
+            let target = if muted { 0.0 } else { targets[k] };
+            let tau = if target > self.level[k] { taus[k].0 } else { taus[k].1 };
+            self.level[k] = sfx::smooth(self.level[k], target, dt, tau);
+            if self.level[k] < 1e-3 && target == 0.0 {
+                self.level[k] = 0.0;
+            }
+            let vol = self.level[k] * s.volume() * MASTER_VOLUME;
+            if (vol - self.sent[k]).abs() > 0.002 || (vol == 0.0 && self.sent[k] != 0.0) {
+                set_sound_volume(&self.sounds[s.index()], vol);
+                self.sent[k] = vol;
+            }
+        }
+        if muted {
+            self.laser_was = firing;
+            self.rcs_was = rcs > 0.1;
+            return;
+        }
+        // laser onset zap
+        if firing && !self.laser_was {
+            self.play(Sfx::LaserZap, 1.0);
+        }
+        self.laser_was = firing;
+        // RCS puffs: on onset, then every 0.22 s while held
+        let rcs_on = rcs > 0.1;
+        self.rcs_t -= dt;
+        if rcs_on && (!self.rcs_was || self.rcs_t <= 0.0) {
+            self.play(Sfx::RcsPuff, (0.5 + 0.5 * rcs.min(1.0)) * if self.rcs_was { 0.7 } else { 1.0 });
+            self.rcs_t = 0.22;
+        }
+        self.rcs_was = rcs_on;
+        // impact / deep-space warning beeps
+        let warn = alive && (app.game.lost_timer > 0.0 || app.game.world.nearest_surface(pl.body.pos).1 < 0.6);
+        self.warn_t -= dt;
+        if warn && self.warn_t <= 0.0 {
+            self.play(Sfx::WarnBeep, 1.0);
+            self.warn_t = 0.75;
+        } else if !warn {
+            self.warn_t = 0.0;
+        }
+    }
+
+    /// Start a one-shot, respecting its voice limit; extra simultaneous
+    /// instances are ducked so a pile-up of explosions does not distort.
+    fn play(&mut self, s: Sfx, vol: f32) {
+        if vol < 0.02 || !self.live() {
+            return;
+        }
+        let group = s.voice_group().index();
+        if let Some(n) = self.voices[group].start(self.clock, s.duration() as f64, s.max_voices()) {
+            let duck = 1.0 / (1.0 + 0.35 * n as f32);
+            let v = (vol.min(1.0) * s.volume() * MASTER_VOLUME * duck).min(1.0);
+            play_sound(&self.sounds[s.index()], PlaySoundParams { looped: false, volume: v });
+        }
     }
 }
 
@@ -2872,7 +3279,7 @@ fn draw_hud(app: &App, cam: &CamView) {
         } else if app.rig.mode == ViewMode::Chase {
             "按住 Alt/中键 自由环视 · 滚轮 缩放 · V 驾驶舱视角".to_string()
         } else {
-            "Tab 释放鼠标 · V 切换视角 · P 暂停 · R 重开".to_string()
+            "Tab 释放鼠标 · V 切换视角 · N 静音 · P 暂停 · R 重开".to_string()
         };
         text_centered(&hint, cx + o, 20.0 + shake_px.y, 13.0, with_a(HUD_DIM, 0.85));
     }
@@ -2984,6 +3391,10 @@ fn draw_hud(app: &App, cam: &CamView) {
         text_right("姿态保持：关", sw - 18.0, ry, 15.0, AMBER);
         ry += 20.0;
     }
+    if app.shows_muted() {
+        text_right("静音", sw - 18.0, ry, 15.0, AMBER);
+        ry += 20.0;
+    }
     if app.show_arc && alive {
         text_right("弹道预测", sw - 18.0, ry, 15.0, ARC);
     }
@@ -3085,7 +3496,7 @@ fn draw_hud(app: &App, cam: &CamView) {
                         ("鼠标 俯仰/偏航   Q/E 滚转   W/S 主推进   A/D 空格/Ctrl RCS", 16.0, dim),
                         ("X 制动入圆轨道   左键 激光   右键 按住预测弹道，松开发射鱼雷", 16.0, dim),
                         ("V 切换视角   Alt/中键 自由环视   滚轮 缩放   H 轨道姿态保持", 16.0, dim),
-                        ("Tab 释放鼠标   M 鼠标模式（锁定/摇杆）", 16.0, dim),
+                        ("Tab 释放鼠标   M 鼠标模式（锁定/摇杆）   N 静音", 16.0, dim),
                         ("按 P / Esc 继续    按 R 重新开始", 20.0, WHITE),
                     ],
                     sw,
@@ -3145,7 +3556,7 @@ fn draw_title(gfx: &mut Gfx, app: &App) {
         ("Tab · M", "释放鼠标 · 鼠标模式"),
         ("V", "切换视角：驾驶舱 / 第三人称"),
         ("Alt / 中键 · 滚轮", "第三人称自由环视 · 缩放"),
-        ("H", "轨道姿态保持 开 / 关"),
+        ("H · N", "轨道姿态保持 开 / 关 · 静音"),
         ("P / Esc · R", "暂停 · 重新开始"),
     ];
     let h = rows.len() as f32 * 25.0 + 26.0;
@@ -3160,6 +3571,9 @@ fn draw_title(gfx: &mut Gfx, app: &App) {
         text_centered("按 Enter 开始", x + w / 2.0, y + h + 50.0, 30.0, rgba(1.0, 0.85, 0.4, 1.0));
     }
     text_centered("三波敌机：无人机、重型炮艇。击毁掉落补给晶体。燃料就是 Δv。", sw / 2.0, sh - 24.0, 16.0, dim);
+    if app.shows_muted() {
+        text_right("静音", sw - 18.0, 30.0, 16.0, AMBER);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3197,11 +3611,174 @@ fn save_screenshot(path: &str) -> Result<(u32, u32), String> {
 }
 
 // ---------------------------------------------------------------------------
+// App icon (`--icon out.png`)
 
-async fn run(args: Args) {
-    init_ui_font();
-    prevent_quit(); // Esc pauses; closing the window is handled below
-    let mut gfx = Gfx {
+/// Logical size of the square icon window (2x physical pixels on Retina).
+const ICON_SIZE: i32 = 1024;
+
+/// Camera-relative placement: `right`, `up` offsets and distance along the view.
+fn icon_place(cam: &CamView, right: f32, up: f32, dist: f32) -> Vec3 {
+    cam.pos + cam.fwd * dist + cam.right * right + cam.up * up
+}
+
+/// Hero shot of the player's fighter: a 3/4 front view of it climbing past the
+/// camera, engines at full burn, lasers firing, the banded gas giant Kronos and
+/// the moon Eos behind it. The
+/// scene is framed for the inner part of macOS's icon grid (the corners are
+/// masked off by `save_icon`).
+fn draw_icon(gfx: &mut Gfx, t: f32) {
+    // camera direction (yaw / pitch of the view in the world, radians)
+    let (yaw, pitch): (f32, f32) = (1.15, 0.10);
+    let fwd = vec3(pitch.cos() * yaw.cos(), pitch.cos() * yaw.sin(), pitch.sin());
+    let fov = 34.0 * PI / 180.0;
+    let mut world = arena::kronos_system();
+    // Kronos sits behind the ship: put the camera where Kronos lands at
+    // (kx, ky) in the frame at distance kd
+    let probe = view_basis(Vec3::ZERO, fwd, Vec3::Z, fov);
+    let (kx, ky, kd) = (1.7, -1.0, 9.0);
+    let cam_pos = -(probe.fwd * kd + probe.right * kx + probe.up * ky);
+    let cam = view_basis(cam_pos, fwd, Vec3::Z, fov);
+    // the moon Eos in the upper left; Talos out of the picture (behind the camera)
+    let eos = icon_place(&cam, -1.5, 1.6, 9.0);
+    world.bodies[1].pos = V3::new(eos.x as f64, eos.y as f64, eos.z as f64);
+    let talos = icon_place(&cam, 0.0, 0.0, -40.0);
+    world.bodies[2].pos = V3::new(talos.x as f64, talos.y as f64, talos.z as f64);
+
+    // the ship: centred, climbing towards the upper left and a little towards
+    // the camera, banked so its top and swept wings show
+    let ship = icon_place(&cam, -0.01, -0.06, 1.62);
+    let nose = (cam.right * -0.7 + cam.up * 0.3 - cam.fwd * 0.4).normalize();
+    let up0 = (cam.up - nose * cam.up.dot(nose)).normalize();
+    let bank: f32 = -0.6;
+    let side = nose.cross(up0);
+    let up = (up0 * bank.cos() + side * bank.sin()).normalize();
+    let right = nose.cross(up).normalize();
+    let frame = Mat3::from_cols(nose, right, up);
+    let at = |o: (f64, f64, f64)| ship + frame * vec3(o.0 as f32, o.1 as f32, o.2 as f32);
+
+    draw_backdrop(gfx, &cam, &world, t);
+    gl_use_material(&gfx.mats.lit);
+    draw_model(&mut gfx.batch, &gfx.fighter, ship, frame, 1.0, 0.0, 0.0);
+    gfx.batch.flush();
+
+    // laser beams firing ahead of the nose (fading out of the frame)
+    gl_use_material(&gfx.mats.line);
+    let target = ship + nose * 6.0;
+    for o in GUN_PORTS {
+        let a = at(o);
+        beam(&mut gfx.batch, &cam, a, target, 0.010, with_a(LASER, 0.75), with_a(LASER, 0.0));
+        beam(&mut gfx.batch, &cam, a, target, 0.0035, rgba(0.9, 1.0, 1.0, 1.0), rgba(0.85, 1.0, 1.0, 0.0));
+    }
+    gfx.batch.flush();
+
+    gl_use_material(&gfx.mats.glow);
+    draw_body_glows(gfx, &cam, &world);
+    // engines at full burn: core, halo, plume and shock diamonds
+    for nz in NOZZLES {
+        let q = at(nz);
+        billboard(&mut gfx.batch, &cam, q, 0.034, rgba(1.0, 1.0, 1.0, 1.0));
+        billboard(&mut gfx.batch, &cam, q, 0.09, rgba(0.3, 0.7, 1.0, 0.85));
+        billboard(&mut gfx.batch, &cam, q, 0.16, rgba(0.2, 0.5, 1.0, 0.25));
+        let tail = q - nose * 0.75;
+        beam(&mut gfx.batch, &cam, q, tail, 0.034, rgba(0.45, 0.8, 1.0, 0.9), rgba(0.1, 0.3, 1.0, 0.0));
+        beam(&mut gfx.batch, &cam, q, q - nose * 0.4, 0.012, rgba(0.95, 1.0, 1.0, 1.0), rgba(0.5, 0.85, 1.0, 0.0));
+        for k in 1..4 {
+            billboard(&mut gfx.batch, &cam, q - nose * (0.08 * k as f32), 0.026 - 0.005 * k as f32, rgba(0.9, 0.97, 1.0, 0.8));
+        }
+    }
+    billboard(&mut gfx.batch, &cam, at(NAV_LEFT), 0.035, rgba(1.0, 0.15, 0.1, 1.0));
+    billboard(&mut gfx.batch, &cam, at(NAV_RIGHT), 0.035, rgba(0.15, 1.0, 0.3, 1.0));
+    billboard(&mut gfx.batch, &cam, at(NAV_TAIL), 0.05, rgba(1.0, 1.0, 1.0, 0.9));
+    for o in GUN_PORTS {
+        billboard(&mut gfx.batch, &cam, at(o), 0.05, rgba(0.6, 0.95, 1.0, 0.95));
+    }
+    gfx.batch.flush();
+}
+
+/// Save the back buffer as an RGBA PNG masked to macOS's rounded icon shape
+/// (an 824/1024 rounded square with a soft drop shadow, transparent outside).
+fn save_icon(path: &str) -> Result<(u32, u32), String> {
+    unsafe {
+        get_internal_gl().flush();
+    }
+    let (w, h) = miniquad::window::screen_size();
+    let (w, h) = (w as i32, h as i32);
+    let mut buf = vec![0u8; (w * h * 4) as usize];
+    unsafe {
+        use miniquad::gl;
+        const GL_PACK_ALIGNMENT: u32 = 0x0D05;
+        gl::glPixelStorei(GL_PACK_ALIGNMENT, 1);
+        gl::glReadPixels(0, 0, w, h, gl::GL_RGBA, gl::GL_UNSIGNED_BYTE, buf.as_mut_ptr() as *mut _);
+    }
+    let s = w.min(h) as f32 / 1024.0;
+    let (half, radius) = (412.0 * s, 185.0 * s);
+    let (cx, cy) = (w as f32 / 2.0, h as f32 / 2.0);
+    // signed distance to the rounded square (negative inside)
+    let sdf = |x: f32, y: f32| -> f32 {
+        let qx = (x - cx).abs() - (half - radius);
+        let qy = (y - cy).abs() - (half - radius);
+        let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
+        outside + qx.max(qy).min(0.0) - radius
+    };
+    let mut out = Vec::with_capacity((w * h * 4) as usize);
+    // GL rows are bottom-up: emit top row first
+    for row in (0..h).rev() {
+        for x in 0..w {
+            let i = ((row * w + x) * 4) as usize;
+            let (px, py) = (x as f32 + 0.5, (h - 1 - row) as f32 + 0.5);
+            let d = sdf(px, py);
+            let cover = (0.5 - d / s.max(1.0)).clamp(0.0, 1.0);
+            // drop shadow: 10 px down, 24 px soft
+            let ds = sdf(px, py - 10.0 * s);
+            let shadow = 0.45 * (1.0 - (ds / (24.0 * s)).clamp(0.0, 1.0)).powi(2);
+            // thin light rim just inside the edge
+            let rim = (1.0 - ((d + 3.0 * s).abs() / (2.0 * s)).min(1.0)) * 0.3;
+            let mut c = [buf[i] as f32, buf[i + 1] as f32, buf[i + 2] as f32];
+            for (k, v) in c.iter_mut().enumerate() {
+                let tint = [150.0, 200.0, 255.0][k];
+                *v += (tint - *v).max(0.0) * rim;
+            }
+            // the masked image over its (black) shadow, straight alpha
+            let a = cover + shadow * (1.0 - cover);
+            let rgb = c.map(|v| if a > 0.0 { (v * cover / a).round().clamp(0.0, 255.0) as u8 } else { 0 });
+            out.extend_from_slice(&[rgb[0], rgb[1], rgb[2], (a * 255.0).round() as u8]);
+        }
+    }
+    let file = std::fs::File::create(path).map_err(|e| format!("{path}: {e}"))?;
+    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w as u32, h as u32);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    let mut wr = enc.write_header().map_err(|e| e.to_string())?;
+    wr.write_image_data(&out).map_err(|e| e.to_string())?;
+    Ok((w as u32, h as u32))
+}
+
+async fn run_icon(path: String) {
+    let mut gfx = make_gfx();
+    // a few frames so the window has its final size before the capture
+    for frame in 0..6 {
+        clear_background(rgba(0.004, 0.006, 0.015, 1.0));
+        draw_icon(&mut gfx, 40.0);
+        if frame == 5 {
+            match save_icon(&path) {
+                Ok((w, h)) => {
+                    println!("orbit-game: icon {path} ({w}x{h})");
+                    std::process::exit(0);
+                }
+                Err(e) => {
+                    eprintln!("failed to write icon: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        next_frame().await;
+    }
+}
+
+// ---------------------------------------------------------------------------
+
+fn make_gfx() -> Gfx {
+    Gfx {
         mats: load_materials(),
         sphere: sphere_tpl(14, 24),
         sphere_lo: sphere_tpl(8, 12),
@@ -3212,10 +3789,23 @@ async fn run(args: Args) {
         gunship: build_gunship(),
         chunks: build_chunks(),
         batch: Batch::new(),
-    };
+    }
+}
+
+async fn run(args: Args) {
+    init_ui_font();
+    prevent_quit(); // Esc pauses; closing the window is handled below
+    let mut gfx = make_gfx();
     let mut app = App::new(&args);
     if !args.demo {
         app.toast("第 1 波来袭".into(), AMBER);
+    }
+    let mut audio = Audio::new(app.sound).await;
+    if app.sound == SoundMode::On && !audio.live() {
+        app.sound = SoundMode::Unavailable;
+    }
+    if app.sound == SoundMode::Unavailable {
+        app.toast("未检测到音频设备：静音运行".into(), AMBER);
     }
     loop {
         if is_quit_requested() {
@@ -3226,6 +3816,7 @@ async fn run(args: Args) {
         // Fixed timestep in demo/screenshot mode keeps captures deterministic.
         let dt = if args.frames.is_some() { 1.0 / 60.0 } else { get_frame_time().min(0.05) };
         app.update(dt);
+        audio.frame(&mut app, dt);
 
         clear_background(rgba(0.004, 0.006, 0.015, 1.0));
         match app.screen {

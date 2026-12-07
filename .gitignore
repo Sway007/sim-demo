@@ -1,4 +1,4 @@
 /rust/target
-/cpp/build*
 *.csv
 .DS_Store
+/dist

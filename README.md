@@ -30,14 +30,31 @@ cd rust && cargo run --release --bin orbit-game
 | H | 轨道姿态保持开 / 关 |
 | M | 鼠标模式：锁定指针 ⇄ 虚拟摇杆 |
 | Tab | 释放 / 锁定鼠标指针 |
+| N | 静音 / 取消静音 |
 | P / Esc | 暂停 |
 | R | 重开 |
+
+音效全部由代码实时合成（`rust/src/sfx.rs`：激光、引擎、鱼雷、爆炸、受击、警报、拾取、过关等 26 种），无音频文件；截图 / 演示模式默认静音（`--sound` 开启）。`orbit-game --dump-sfx DIR` 可把全部音效导出为 WAV。
 
 模型全部由代码程序化生成（战机 686 个三角形、无人机 290、炮艇 536），无外部模型文件。设计细节见 `docs/GAME_DESIGN.md`。
 
 界面为中文，字体是思源黑体（Noto Sans SC，SIL OFL 1.1）的子集 `rust/assets/fonts/NotoSansSC-UI.ttf`，编译时打包进可执行文件。新增中文界面文字后运行 `scripts/make-ui-font.sh` 重新生成子集（需要 `pip install fonttools`），否则新字会显示为方框。
 
 截图模式（CI 用）：`orbit-game --demo --level K [--view chase] --frames 300 --screenshot out.png`
+
+## 打包成 macOS App
+
+在 Mac 上执行（需要 rustup；`sips`、`iconutil`、`codesign`、`hdiutil` 是 macOS 自带的）：
+
+```bash
+scripts/package-macos.sh            # 生成 dist/轨道猎手.app 和 dist/OrbitHunter-<版本>.dmg
+scripts/package-macos.sh --universal   # 同时支持 Apple Silicon 与 Intel（需先 rustup target add x86_64-apple-darwin aarch64-apple-darwin）
+```
+
+- `.app` 可直接双击运行或拖进「应用程序」；`.dmg` 打开后把 App 拖到 Applications 即可安装。
+- 字体、模型、音效都编译在可执行文件里，App 包只含可执行文件、`Info.plist` 和图标（`rust/assets/icon/icon-1024.png`，由 `orbit-game --icon` 渲染生成）。
+- App 为本机 ad-hoc 签名：在构建它的 Mac 上直接可用；发给别人时对方首次需右键 →「打开」。要完全免提示，需要 Apple Developer ID 签名 + 公证。
+- CI 每次运行都会在 Mac 上打包，产物在 `~/sim-demo-ci/run-<编号>/`。
 
 ## 2D 图形界面（sim-gui）
 
@@ -93,7 +110,10 @@ rust/
   src/camera.rs          驾驶舱 / 第三人称相机
   src/bin/sim-gui.rs     2D 图形界面（eframe/egui）
   src/bin/orbit-game.rs  3D 游戏：渲染、输入、HUD、模型、特效（macroquad，OpenGL + 自定义着色器）
+  src/sfx.rs             音效合成（WAV 生成）+ 单元测试
   assets/fonts/          界面中文字体子集 + OFL 许可证
+  assets/icon/           App 图标（1024×1024）
+scripts/package-macos.sh 打包 .app / .dmg
 docs/GAME_DESIGN.md      3D 游戏设计文档
 ```
 
