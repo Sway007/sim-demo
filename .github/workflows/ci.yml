@@ -38,3 +38,8 @@ jobs:
           ./target/release/sim-gui --frames 180 --screenshot "$OUT/rust-gui.png"
           for L in 1 2 3; do ./target/release/orbit-game --demo --level $L --frames 300 --screenshot "$OUT/rust-game-L$L.png"; done
           ./target/release/orbit-game --demo --level 1 --view chase --frames 300 --screenshot "$OUT/rust-game-L1-chase.png"
+      - name: Package macOS app (.app + .dmg, kept on this Mac)
+        run: |
+          OUT="$HOME/sim-demo-ci/run-${{ github.run_number }}"
+          ../scripts/package-macos.sh "$OUT"
+          "$OUT/轨道猎手.app/Contents/MacOS/orbit-game" --demo --frames 120 --screenshot "$OUT/app-smoke.png"
