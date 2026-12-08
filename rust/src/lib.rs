@@ -1,11 +1,13 @@
-//! N-body gravity simulation core shared by the `sim-demo` CLI and the `sim-gui` GUI,
-//! plus the 3D world (`sim3d`), the Kronos battlefield (`arena`) and the game rules
-//! (`combat`) of the `orbit-game` cockpit shooter "Orbit Hunter" and its synthesised
-//! sound effects (`sfx`).
+//! N-body gravity simulation core shared by the `sim-demo` CLI and the `sim-gui` GUI
+//! (`sim`, `sim3d`), plus the pure game logic of `ocean-aces` "怒海长空 Ocean Aces":
+//! the lift-based flight model and mouse-aim assistant (`flight`), weapons, AI,
+//! ships, waves and scoring (`battle`), the camera rig (`camera`), synthesised
+//! sound effects (`sfx`) and procedural 3D models (`models`).
 
-pub mod arena;
+pub mod battle;
 pub mod camera;
-pub mod combat;
+pub mod flight;
+pub mod models;
 pub mod render;
 pub mod sfx;
 pub mod sim;
