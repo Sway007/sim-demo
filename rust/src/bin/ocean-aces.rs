@@ -1865,7 +1865,7 @@ fn draw_hud(app: &App, cam: &CamView) {
             ("P / Esc 继续    R 重新开始本波".into(), 18.0, HUD_DIM),
             ("鼠标 瞄准   W/S 油门   Shift 加力   A/D 横滚   Q/E 方向舵".into(), 16.0, HUD_DIM),
             ("左键 机枪   右键/B 投弹   V 视角   Alt/中键 自由视角   滚轮 缩放".into(), 16.0, HUD_DIM),
-            ("N 静音   Tab 释放鼠标   M 鼠标模式".into(), 16.0, HUD_DIM),
+            ("N 静音   Tab 释放鼠标   M 鼠标模式   [ / ] 转向灵敏度".into(), 16.0, HUD_DIM),
         ]
     } else {
         match game.phase {
@@ -2837,12 +2837,29 @@ enum MouseMode {
 }
 
 /// Radians of aim travel per half-screen-width of mouse motion.
-const MOUSE_SENS: f32 = 1.4;
+const MOUSE_SENS: f32 = 0.8;
 /// Furthest the aim point may lead the nose.
 const AIM_MAX_OFF: f64 = 1.25;
 /// Virtual stick: aim offset from the nose at full deflection.
-const STICK_AIM: f64 = 0.9;
+const STICK_AIM: f64 = 0.6;
 const FREE_LOOK_SENS: f32 = 2.6;
+/// Player sensitivity multiplier range and step ([ / ] keys).
+const SENS_MIN: f32 = 0.3;
+const SENS_MAX: f32 = 2.0;
+const SENS_STEP: f32 = 0.1;
+
+/// Flight assistant for interactive play: gentler than the AI's / demo's so
+/// the plane eases into a turn instead of snapping onto the mouse. All gains
+/// scale with the player's sensitivity setting.
+fn player_assistant(sens: f32) -> flight::Assistant {
+    let k = sens as f64;
+    flight::Assistant {
+        max_g: (6.0 * k.sqrt()).clamp(4.0, 7.0),
+        turn_gain: 2.0 * k,
+        roll_gain: 1.7 * k.sqrt(),
+        ..flight::Assistant::default()
+    }
+}
 /// Throttle change per second for W/S.
 const THROTTLE_RATE: f64 = 0.6;
 /// Side / height offset of the demo's chase camera (radians) so the bank shows.
@@ -2871,6 +2888,8 @@ struct App {
     grab_settle: u32,
     grab_time: f32,
     grab_motion_seen: bool,
+    /// Steering sensitivity multiplier ([ / ] keys), 1.0 = default.
+    sens: f32,
     /// Mouse-aim direction (world, unit).
     aim: V3,
     throttle: f64,
@@ -2923,6 +2942,7 @@ impl App {
             grab_settle: 0,
             grab_time: 0.0,
             grab_motion_seen: false,
+            sens: 1.0,
             aim,
             throttle: game.player.plane.throttle,
             controls: Controls::default(),
@@ -3117,6 +3137,16 @@ impl App {
         self.free_held = !self.demo
             && self.rig.mode == ViewMode::Chase
             && (is_key_down(KeyCode::LeftAlt) || is_key_down(KeyCode::RightAlt) || is_mouse_button_down(MouseButton::Middle));
+        let dsens = (is_key_pressed(KeyCode::RightBracket) || is_key_pressed(KeyCode::Equal)) as i32
+            - (is_key_pressed(KeyCode::LeftBracket) || is_key_pressed(KeyCode::Minus)) as i32;
+        if dsens != 0 {
+            self.sens = (self.sens + dsens as f32 * SENS_STEP).clamp(SENS_MIN, SENS_MAX);
+            self.sens = (self.sens * 10.0).round() / 10.0;
+            self.toast(format!("转向灵敏度 {:.0}%", self.sens * 100.0), HUD);
+        }
+        if !self.demo {
+            self.game.assistant = player_assistant(self.sens);
+        }
         if is_key_pressed(KeyCode::M) {
             self.mouse_mode = if self.mouse_mode == MouseMode::Locked { MouseMode::Stick } else { MouseMode::Locked };
             self.released = false;
@@ -3235,10 +3265,10 @@ impl App {
                     self.grab_motion_seen = true;
                 }
                 // delta = last - current: moving right gives d.x < 0
-                let right = -d.x * MOUSE_SENS;
-                let up = d.y * MOUSE_SENS * (sh / sw);
+                let right = -d.x * MOUSE_SENS * self.sens;
+                let up = d.y * MOUSE_SENS * self.sens * (sh / sw);
                 if self.free_held {
-                    let k = FREE_LOOK_SENS / MOUSE_SENS;
+                    let k = FREE_LOOK_SENS / (MOUSE_SENS * self.sens);
                     self.rig.free_look((right * k) as f64, (up * k) as f64);
                     return;
                 }
@@ -3265,8 +3295,9 @@ impl App {
                 }
                 // deflect from the nose in the level frame (screen right = turn right)
                 let p = &self.game.player.plane;
-                let h = p.heading() - o.x as f64 * STICK_AIM;
-                let e = (p.fwd().z.clamp(-1.0, 1.0).asin() - o.y as f64 * STICK_AIM).clamp(-1.45, 1.45);
+                let stick_aim = STICK_AIM * self.sens as f64;
+                let h = p.heading() - o.x as f64 * stick_aim;
+                let e = (p.fwd().z.clamp(-1.0, 1.0).asin() - o.y as f64 * stick_aim).clamp(-1.45, 1.45);
                 self.aim = flight::dir_from(h, e);
             }
         }
@@ -3568,5 +3599,45 @@ impl App {
                 w.pts.pop_front();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod feel_tests {
+    use super::player_assistant;
+    use sim_demo::flight::{angle_between, deg, heading_dir, kmh, Assistant, Plane, DT, FIGHTER, G};
+    use sim_demo::vec3::Vec3;
+
+    /// 90° turn at 400 km/h: (seconds to within 2°, peak roll rate °/s, peak g).
+    fn turn(a: Assistant) -> (f64, f64, f64) {
+        let mut p = Plane::new(FIGHTER, Vec3::new(0.0, 0.0, 1500.0), 0.0, kmh(400.0));
+        let aim = heading_dir(deg(-90.0));
+        let (mut roll_rate, mut g, mut prev_bank, mut prev_vel) = (0.0f64, 0.0f64, p.bank(), p.vel);
+        for i in 0..(15.0 / DT) as usize {
+            let s = a.fly(&p, aim, 1.0, false).stick;
+            p.step(&s, DT);
+            roll_rate = roll_rate.max(((p.bank() - prev_bank) / DT).abs().to_degrees());
+            let acc = (p.vel - prev_vel) * (1.0 / DT) + Vec3::Z * G;
+            g = g.max(acc.norm() / G);
+            prev_bank = p.bank();
+            prev_vel = p.vel;
+            if angle_between(heading_dir(p.heading()), aim) < deg(2.0) {
+                return (i as f64 * DT, roll_rate, g);
+            }
+        }
+        (f64::INFINITY, roll_rate, g)
+    }
+
+    #[test]
+    fn player_turn_is_gentler_than_the_ai_but_still_turns() {
+        let ai = turn(Assistant { max_g: 7.0, ..Assistant::default() });
+        let me = turn(player_assistant(1.0));
+        let lo = turn(player_assistant(0.3));
+        let hi = turn(player_assistant(2.0));
+        println!("90° turn @400 km/h  (time s, peak roll °/s, peak g)\n  AI {ai:.1?}\n  player 100% {me:.1?}\n  player 30% {lo:.1?}\n  player 200% {hi:.1?}");
+        assert!(me.1 < ai.1 && me.2 <= ai.2 + 0.1, "player should roll/pull less hard than the AI");
+        assert!(me.0 < 8.0, "a 90° turn must still complete: {:.1} s", me.0);
+        assert!(lo.0 < 15.0 && lo.1 < me.1, "30% is gentler still");
+        assert!(hi.0 <= me.0, "200% is quicker");
     }
 }
