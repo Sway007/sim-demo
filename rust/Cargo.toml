@@ -19,8 +19,12 @@ name = "sim-gui"
 path = "src/bin/sim-gui.rs"
 
 [[bin]]
-name = "orbit-game"
-path = "src/bin/orbit-game.rs"
+name = "ocean-aces"
+path = "src/bin/ocean-aces.rs"
+
+[[bin]]
+name = "model-viewer"
+path = "src/bin/model-viewer.rs"
 
 [dependencies]
 # GUI only (the library and the `sim-demo` CLI use none of these).
@@ -28,7 +32,7 @@ path = "src/bin/orbit-game.rs"
 eframe = { version = "=0.38.0", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
 egui_plot = "=0.39.0"
 png = "0.18"
-# orbit-game only: pure-Rust OpenGL engine (miniquad) + quad-snd audio (CoreAudio on macOS, ALSA on Linux).
+# ocean-aces / model-viewer only: pure-Rust OpenGL engine (miniquad) + quad-snd audio (CoreAudio on macOS, ALSA on Linux).
 macroquad = { version = "=0.4.16", default-features = false, features = ["audio"] }
 
 [profile.release]

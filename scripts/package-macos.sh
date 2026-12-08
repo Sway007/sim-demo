@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Package 轨道猎手 (orbit-game) as a macOS .app bundle and a .dmg disk image.
+# Package 怒海长空 (ocean-aces) as a macOS .app bundle and a .dmg disk image.
 #
 # Usage:  scripts/package-macos.sh [OUT_DIR] [--universal]
 #   OUT_DIR      where to put the .app and .dmg (default: ./dist)
@@ -23,13 +23,13 @@ done
 [[ "$(uname -s)" == "Darwin" ]] || { echo "package-macos.sh must run on macOS"; exit 1; }
 export PATH="$HOME/.cargo/bin:$PATH"
 
-APP_NAME="轨道猎手"
-BIN="orbit-game"
-BUNDLE_ID="dev.sim-demo.orbit-hunter"
+APP_NAME="怒海长空"
+BIN="ocean-aces"
+BUNDLE_ID="dev.sim-demo.ocean-aces"
 VERSION="$(sed -n 's/^version *= *"\(.*\)"/\1/p' "$ROOT/rust/Cargo.toml" | head -1)"
-BUILD="$(git -C "$ROOT" rev-list --count HEAD 2>/dev/null || echo 1)"
+BUILD="$(date -u +%Y%m%d%H%M)"
 APP="$OUT/$APP_NAME.app"
-DMG="$OUT/OrbitHunter-$VERSION.dmg"
+DMG="$OUT/OceanAces-$VERSION.dmg"
 
 echo "==> building $BIN $VERSION (build $BUILD)"
 cd "$ROOT/rust"
@@ -80,7 +80,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>LSMinimumSystemVersion</key><string>11.0</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.action-games</string>
   <key>NSHighResolutionCapable</key><true/>
-  <key>NSHumanReadableCopyright</key><string>Orbit Hunter — N-body space shooter demo</string>
+  <key>NSHumanReadableCopyright</key><string>Ocean Aces — WWII-style air combat demo</string>
 </dict>
 </plist>
 PLIST

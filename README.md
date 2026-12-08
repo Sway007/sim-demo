@@ -1,6 +1,6 @@
 # sim-demo
 
-N 体引力仿真 Demo（Rust）：包含 **3D 小游戏 `orbit-game`**、**2D 图形界面 `sim-gui`** 和命令行 `sim-demo`。仿真核心零依赖；一个"太阳 + 5 颗行星"的玩具太阳系，用 **Velocity Verlet**（辛积分器）推进，并检查能量与动量守恒。
+N 体引力仿真 Demo（Rust）：包含 **3D 二战海空战游戏 `ocean-aces`**、**2D 图形界面 `sim-gui`** 和命令行 `sim-demo`。仿真核心零依赖；一个"太阳 + 5 颗行星"的玩具太阳系，用 **Velocity Verlet**（辛积分器）推进，并检查能量与动量守恒。
 
 ## 物理模型（第一性原理）
 
@@ -8,51 +8,67 @@ N 体引力仿真 Demo（Rust）：包含 **3D 小游戏 `orbit-game`**、**2D �
 - 积分：Velocity Verlet —— 半步速度 → 整步位置 → 重算加速度 → 半步速度。二阶精度、时间可逆、辛结构，所以长期能量不漂移。
 - 验证：总能量 `E = K + U` 相对漂移 ~1e-10；总动量 ~1e-12（初始化时扣除了质心速度）。
 
-## 3D 太空射击游戏：轨道猎手 Orbit Hunter（orbit-game）
+## 3D 二战海空战：怒海长空 Ocean Aces（ocean-aces）
 
-在一颗气态巨行星（克洛诺斯）和两颗卫星的**真实 N 体引力场**里驾驶战机格斗。飞船、敌机、等离子弹、鱼雷全部受引力影响——**鱼雷沿弯曲弹道飞行**，按住右键能看到预测弧线。可随时在**驾驶舱第一人称**和**第三人称**之间切换（V 键）。3 波敌人：无人机 → 多倾角无人机 → 无人机 + 重型炮艇。
+驾驶一架螺旋桨舰载战斗机（蓝方）在海面上空与赤方作战。阵营和涂装都是虚构的。共 3 波：
+
+1. 4 架战斗机；
+2. 3 架带自卫炮塔的轰炸机和 3 架护航战斗机；
+3. **敌军航母**（约 250 m，8 座高炮按提前量打高射炮弹，每 25 s 从甲板起飞一架战斗机）、驱逐舰和巡逻战机。
+
+用机枪和 250 kg 炸弹击沉舰船（击沉航母 +2000）。按 V 在**驾驶舱第一人称**和**第三人称**之间切换。
 
 ```bash
-cd rust && cargo run --release --bin orbit-game
+cd rust && cargo run --release --bin ocean-aces
 ```
 
 | 输入 | 作用 |
 |---|---|
 | Enter | 开始 / 下一波 |
-| 鼠标 | 瞄准（俯仰 / 偏航），Q / E 滚转 |
-| W / S | 前进 / 后退推进 |
-| A / D、Space / Ctrl | 侧向、上下推进 |
-| X（按住） | 制动，回到绕最近天体的圆轨道 |
-| 左键（按住） | 激光（会过热） |
-| 右键 | 按住看鱼雷弹道，松开发射 |
+| 鼠标 | 指向想飞去的方向，飞行辅助自动"先滚转、再拉杆" |
+| W / S | 油门加 / 减；Shift 战斗应急功率（会过热） |
+| A / D | 手动滚转；Q / E 方向舵 |
+| 左键（按住） | 4 挺机枪（弹道受重力下坠） |
+| 右键 / B | 投弹（屏幕上显示预测落点） |
 | V | 切换 驾驶舱 ⇄ 第三人称 |
 | Alt / 中键（第三人称） | 绕飞机自由环视；滚轮缩放 |
-| H | 轨道姿态保持开 / 关 |
-| M | 鼠标模式：锁定指针 ⇄ 虚拟摇杆 |
+| M | 鼠标模式：锁定瞄准 ⇄ 虚拟摇杆 |
 | Tab | 释放 / 锁定鼠标指针 |
 | N | 静音 / 取消静音 |
 | P / Esc | 暂停 |
-| R | 重开 |
+| R | 重开本波 |
 
-音效全部由代码实时合成（`rust/src/sfx.rs`：激光、引擎、鱼雷、爆炸、受击、警报、拾取、过关等 26 种），无音频文件；截图 / 演示模式默认静音（`--sound` 开启）。`orbit-game --dump-sfx DIR` 可把全部音效导出为 WAV。
+**飞行模型（第一性原理）**：
 
-模型全部由代码程序化生成（战机 686 个三角形、无人机 290、炮艇 536），无外部模型文件。设计细节见 `docs/GAME_DESIGN.md`。
+- **受力**：
+  - 推力 `T = η·P / max(v, 30)`，其中 P = 1100 kW，η = 0.8；
+  - 升力 `L = ½ρv²S·C_L`，C_L = 5α，α > 16° 失速；
+  - 阻力系数 `C_D = 0.0165 + 0.055·C_L²`；
+  - 空气密度 `ρ = 1.225·e^(−h/8500)`；
+  - 重力；侧滑产生侧力。
+- **侧倾从哪来**：转弯所需的向心力只能由升力的水平分量提供，所以必须倾斜机身。协调转弯满足 `R = v² / (g·tanφ)`，过载 `n = 1/cosφ`。飞行辅助先算出所需的升力方向，再把机身"上方"滚到这个方向上，所以画面里的侧倾是物理算出来的，不是预设的动画。同时，副翼、升降舵、方向舵按实际操纵量偏转，螺旋桨转速高时显示为半透明桨盘。
+- **实测**（有单元测试覆盖）：
+  - 海平面极速 540–620 km/h；
+  - 失速约 150 km/h；
+  - 400 km/h、60° 坡度时转弯半径约 726 m，与公式一致。
 
-界面为中文，字体是思源黑体（Noto Sans SC，SIL OFL 1.1）的子集 `rust/assets/fonts/NotoSansSC-UI.ttf`，编译时打包进可执行文件。新增中文界面文字后运行 `scripts/make-ui-font.sh` 重新生成子集（需要 `pip install fonttools`），否则新字会显示为方框。
+**模型和音效**：飞机和舰船模型全部由代码生成（`rust/src/models.rs`）。三角形数：玩家战机 2437、敌战斗机 2486、轰炸机 3469、航母 6595、驱逐舰 1584。模型带可动部件：舵面、螺旋桨、炮塔、高炮、雷达。用 `model-viewer --model player|enemy|bomber|carrier|destroyer` 可单独查看。音效也是实时合成的（`rust/src/sfx.rs`，23 种），没有任何外部资源文件。截图 / 演示模式默认静音（`--sound` 开启）；`ocean-aces --dump-sfx DIR` 可导出全部 WAV。设计细节见 `docs/GAME_DESIGN.md`。
 
-截图模式（CI 用）：`orbit-game --demo --level K [--view chase] --frames 300 --screenshot out.png`
+界面为中文，字体是思源黑体（Noto Sans SC，SIL OFL 1.1）的子集 `rust/assets/fonts/NotoSansSC-UI.ttf`，编译时打包进可执行文件。新增中文界面文字后，运行 `scripts/make-ui-font.sh` 重新生成子集（需要 `pip install fonttools`），否则新字会显示为方框。
+
+截图模式（CI 用）：`ocean-aces --demo --level K [--view chase] --frames 300 --screenshot out.png`。另外 `--scene turn|flak|bomb|kill` 可直接生成急转弯、高炮、投弹、击落四种场景的截图。
 
 ## 打包成 macOS App
 
 在 Mac 上执行（需要 rustup；`sips`、`iconutil`、`codesign`、`hdiutil` 是 macOS 自带的）：
 
 ```bash
-scripts/package-macos.sh            # 生成 dist/轨道猎手.app 和 dist/OrbitHunter-<版本>.dmg
+scripts/package-macos.sh            # 生成 dist/怒海长空.app 和 dist/OceanAces-<版本>.dmg
 scripts/package-macos.sh --universal   # 同时支持 Apple Silicon 与 Intel（需先 rustup target add x86_64-apple-darwin aarch64-apple-darwin）
 ```
 
 - `.app` 可直接双击运行或拖进「应用程序」；`.dmg` 打开后把 App 拖到 Applications 即可安装。
-- 字体、模型、音效都编译在可执行文件里，App 包只含可执行文件、`Info.plist` 和图标（`rust/assets/icon/icon-1024.png`，由 `orbit-game --icon` 渲染生成）。
+- 字体、模型、音效都编译在可执行文件里，App 包只含可执行文件、`Info.plist` 和图标（`rust/assets/icon/icon-1024.png`，由 `ocean-aces --icon` 渲染生成）。
 - App 为本机 ad-hoc 签名：在构建它的 Mac 上直接可用；发给别人时对方首次需右键 →「打开」。要完全免提示，需要 Apple Developer ID 签名 + 公证。
 - CI 每次运行都会在 Mac 上打包，产物在 `~/sim-demo-ci/run-<编号>/`。
 
@@ -77,7 +93,7 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh   # 已安装可�
 cd rust
 cargo build --release
 cargo test --release
-./target/release/orbit-game     # 3D 太空射击游戏
+./target/release/ocean-aces     # 3D 二战海空战游戏
 ./target/release/sim-gui        # 2D 图形界面
 ./target/release/sim-demo --animate   # 命令行版
 ```
@@ -105,11 +121,13 @@ rust/
   src/render.rs          ASCII 渲染
   src/main.rs            CLI（sim-demo）
   src/vec3.rs, sim3d.rs  3D 向量与 3D N 体世界（测试粒子）+ 单元测试
-  src/arena.rs           战场：克洛诺斯 + 两颗卫星的引力系统
-  src/combat.rs          游戏规则：武器、敌机 AI、波次、伤害、拾取、演示自动驾驶 + 单元测试
+  src/flight.rs          飞行模型：升力/阻力/推力、失速、鼠标瞄准飞行辅助 + 单元测试
+  src/battle.rs          战斗规则：武器、炸弹、敌机 AI、航母/驱逐舰、高炮、波次、计分、演示自动驾驶 + 单元测试
+  src/models.rs          程序化飞机/舰船模型（带可动部件）+ 单元测试
   src/camera.rs          驾驶舱 / 第三人称相机
   src/bin/sim-gui.rs     2D 图形界面（eframe/egui）
-  src/bin/orbit-game.rs  3D 游戏：渲染、输入、HUD、模型、特效（macroquad，OpenGL + 自定义着色器）
+  src/bin/ocean-aces.rs  3D 游戏：渲染、海面天空云岛、输入、HUD、特效（macroquad，OpenGL + 自定义着色器）
+  src/bin/model-viewer.rs 模型查看器
   src/sfx.rs             音效合成（WAV 生成）+ 单元测试
   assets/fonts/          界面中文字体子集 + OFL 许可证
   assets/icon/           App 图标（1024×1024）
